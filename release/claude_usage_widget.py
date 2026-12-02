@@ -8,6 +8,16 @@ Claude 사용량 위젯 (Windows / 표준 라이브러리 전용)
   https://api.anthropic.com/api/oauth/usage 를 주기적으로 호출하고,
   5시간 / 7일 사용률을 항상 위에 떠 있는 작은 창에 표시합니다.
 
+V12.7 에서 바뀐 점
+  - 프로그램 하나(ClaudeUsageWidget.exe)로 나옵니다. 파이썬·Pillow 설치가 필요 없습니다.
+    이 .py 도 그대로 쓸 수 있고, .py 로 쓰면 업데이트도 .py 로 받습니다.
+  - 업데이트할 때 기본으로 백업(.bak)을 남기지 않습니다. 설치하는 동안만 .old 로 두었다가
+    새 버전이 뜨면 지웁니다. 남기려면 우클릭 → 업데이트 → 이전 버전 남기기.
+  - 업데이트는 서명된 목록(manifest.txt: 버전 + 파일별 SHA-256)으로 확인합니다.
+  - 설명서 열기: exe 안에 든 설명서를 이 PC 의 PDF 프로그램으로 바로 엽니다.
+    없으면 저장소에서 받아(목록과 대조) 엽니다. 브라우저의 깃허브 페이지로 가지 않습니다.
+  - 자동 채팅: 직접 보내면 결과 창이 뜨고, 카드에 최근 결과가 보입니다.
+
 V12.6 에서 바뀐 점
   - 자동 채팅: 5시간 창은 첫 메시지 때부터 시작되므로, 정해 둔 시각에 아주 짧은 메시지를
     Claude Code(-p, Haiku, 도구 없음, 짧은 시스템 프롬프트)로 보내 창을 미리 시작시킵니다.
@@ -88,6 +98,7 @@ V12 에서 바뀐 점
   폴링 간격은 180초 미만으로 내리지 않도록 막아두었습니다.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -120,12 +131,18 @@ REFRESH_COMMAND = ("mcp", "list")
 REFRESH_TIMEOUT = 60      # 초. 갱신 명령을 이만큼 기다립니다.
 
 # 업데이트. 배포할 때 이 번호를 올리고 release_widget.py 로 서명해 올립니다.
-APP_VERSION = "12.6"
+APP_VERSION = "12.7"
+# exe 로 묶여 실행 중인지(PyInstaller). exe 면 exe 를, 아니면 이 .py 를 업데이트합니다.
+FROZEN = bool(getattr(sys, "frozen", False))
+EXE_NAME = "ClaudeUsageWidget.exe"
 UPDATE_REPO = "SmileDao113/claude-usage-widget"   # 공개 저장소여야 합니다.
 UPDATE_BRANCH = "main"
 UPDATE_DIR = "release"
-UPDATE_FILE = "claude_usage_widget.py"
+UPDATE_FILE = "claude_usage_widget.py"   # V12.5·12.6 은 이 파일과 .sig 로 업데이트합니다.
 UPDATE_VERSION_FILE = "version.txt"
+# V12.7 부터: 버전과 각 파일의 SHA-256 을 적은 목록에 서명하고, 받은 파일을 목록과 대조합니다.
+# exe 안에서는 버전 번호를 읽을 수 없으므로, 버전도 서명된 목록에서 읽어야 되돌리기 공격을 막습니다.
+UPDATE_MANIFEST = "manifest.txt"
 UPDATE_NAMESPACE = "claude-usage-widget"     # 서명 용도. 다른 용도의 서명을 재사용하지 못하게 합니다.
 UPDATE_IDENTITY = "widget-release"
 # 이 키로 서명된 파일만 설치합니다. 비밀 키는 배포하는 PC 의 ~/.ssh/claude_widget_release 에만 있습니다.
@@ -136,8 +153,9 @@ UPDATE_SIGNERS = (
 UPDATE_CHECK_EVERY = 12 * 3600   # 초. 자동 확인 간격.
 UPDATE_FIRST_DELAY = 60          # 초. 켜고 나서 첫 확인까지.
 UPDATE_START_TIMEOUT = 25        # 초. 새 버전이 이 안에 뜨지 않으면 이전 버전으로 되돌립니다.
-UPDATE_MAX_BYTES = 2_000_000
-# 설명서. 위젯 폴더에 이 버전의 PDF 가 없으면 저장소의 최신 설명서를 브라우저로 엽니다.
+UPDATE_MAX_BYTES = 120_000_000
+# 설명서. exe 에는 안에 들어 있고, .py 는 같은 폴더의 PDF 를 씁니다. 둘 다 없으면 저장소에서
+# 받아(서명된 목록과 대조) 이 PC 의 PDF 프로그램으로 엽니다.
 MANUAL_LOCAL = "Claude_사용량_위젯_설명서_V{version}.pdf"
 MANUAL_RELEASE = "설명서.pdf"
 
@@ -155,6 +173,8 @@ AUTO_CHAT_STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE
                        "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 # 새 버전이 제대로 떴다는 표시를 남길 파일 경로를 이 환경변수로 넘깁니다.
 UPDATE_MARKER_ENV = "CLAUDE_WIDGET_UPDATE_MARKER"
+# 시험용: 1 이면 켜자마자 업데이트를 확인하고, 새 버전이 있으면 묻지 않고 설치합니다.
+UPDATE_TEST_ENV = "CLAUDE_WIDGET_TEST_AUTOINSTALL"
 
 WIDTH = 250
 BG = "#12141a"
@@ -240,7 +260,7 @@ def load_config() -> dict:
            "clear_text": "black", "text_outline": True,
            "ring_keys": ["five_hour", "seven_day"],
            "hover_open": True, "hover_distance": 16, "auto_login": True,
-           "auto_update": True, "auto_chat": dict(AUTO_CHAT_DEFAULT),
+           "auto_update": True, "update_keep_backup": False, "auto_chat": dict(AUTO_CHAT_DEFAULT),
            "auto_chat_last": 0.0, "auto_chat_result": ""}
     path = config_dir() / "config.json"
     try:
@@ -817,7 +837,8 @@ def update_base_url() -> str:
 
 
 def download_update_file(name, limit) -> bytes:
-    request = urllib.request.Request(update_base_url() + name, headers={
+    from urllib.parse import quote
+    request = urllib.request.Request(update_base_url() + quote(name), headers={
         "User-Agent": f"{APP_NAME}/{APP_VERSION}", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=20, context=ssl_context()) as response:
         data = response.read(limit + 1)
@@ -872,57 +893,131 @@ def signed_version(content: bytes):
     return match.group(1).decode("ascii") if match else None
 
 
-def fetch_verified_update():
-    """새 버전을 받아 서명·버전·문법을 확인합니다. (버전, 내용) 을 돌려줍니다."""
-    content = download_update_file(UPDATE_FILE, UPDATE_MAX_BYTES)
-    signature = download_update_file(UPDATE_FILE + ".sig", 10_000)
+def fetch_manifest() -> dict:
+    """서명된 파일 목록을 받아 확인합니다. {"version": "12.7", "files": {이름: (sha256, 크기)}}"""
+    content = download_update_file(UPDATE_MANIFEST, 20_000)
+    signature = download_update_file(UPDATE_MANIFEST + ".sig", 10_000)
     verify_signature(content, signature)
-    version = signed_version(content)     # 서명된 내용 안의 번호라 믿을 수 있습니다.
+    version, files = None, {}
+    for line in content.decode("utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "version":
+            version = parts[1]
+        elif len(parts) == 3 and re.fullmatch(r"[0-9a-f]{64}", parts[1]) and parts[2].isdigit():
+            files[parts[0]] = (parts[1], int(parts[2]))
     if parse_version(version) is None:
-        raise WidgetError("받은 파일에서 버전 번호를 찾지 못했습니다.")
+        raise WidgetError("서명된 목록에서 버전 번호를 찾지 못했습니다.")
+    return {"version": version, "files": files}
+
+
+def download_listed(manifest, name) -> bytes:
+    """목록에 있는 파일을 받아 크기와 SHA-256 이 목록과 같은지 확인합니다."""
+    if name not in manifest["files"]:
+        raise WidgetError(f"저장소의 서명된 목록에 {name} 이 없습니다.")
+    digest, size = manifest["files"][name]
+    if size > UPDATE_MAX_BYTES:
+        raise WidgetError(f"업데이트 파일이 너무 큽니다: {name}")
+    data = download_update_file(name, size)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise WidgetError("받은 파일이 서명된 목록과 달라 설치하지 않았습니다.\n"
+                          "(누군가 파일을 바꿨거나, 받는 도중 손상됐을 수 있습니다)")
+    return data
+
+
+def fetch_verified_update():
+    """새 버전을 받아 서명·버전·내용을 확인합니다. (버전, 내용) 을 돌려줍니다."""
+    manifest = fetch_manifest()
+    version = manifest["version"]     # 서명된 목록 안의 번호라 믿을 수 있습니다.
     if not is_newer(version):
         # 서명된 옛 버전을 '최신'으로 다시 올려 되돌리는 공격도 여기서 막힙니다.
         raise WidgetError(f"받은 버전({version})이 지금 버전({APP_VERSION})보다 새롭지 않습니다.")
-    try:
-        compile(content, UPDATE_FILE, "exec")   # 문법만 확인합니다. 실행하지 않습니다.
-    except SyntaxError as exc:
-        raise WidgetError(f"받은 파일에 문법 오류가 있습니다: {exc}") from exc
+    content = download_listed(manifest, EXE_NAME if FROZEN else UPDATE_FILE)
+    if FROZEN:
+        if content[:2] != b"MZ":
+            raise WidgetError("받은 파일이 윈도우 프로그램이 아닙니다.")
+    else:
+        if signed_version(content) != version:
+            raise WidgetError("받은 파일의 버전이 목록과 다릅니다.")
+        try:
+            compile(content, UPDATE_FILE, "exec")   # 문법만 확인합니다. 실행하지 않습니다.
+        except SyntaxError as exc:
+            raise WidgetError(f"받은 파일에 문법 오류가 있습니다: {exc}") from exc
     return version, content
 
 
-def script_path() -> Path:
-    return Path(__file__).resolve()
+def app_path() -> Path:
+    """업데이트로 바꿀 파일: exe 로 실행 중이면 그 exe, 아니면 이 .py."""
+    return Path(sys.executable).resolve() if FROZEN else Path(__file__).resolve()
+
+
+script_path = app_path   # V12.6 까지의 이름
 
 
 def backup_path() -> Path:
-    script = script_path()
-    return script.with_name(script.name + ".bak")
+    """'업데이트할 때 이전 버전 남기기' 를 켰을 때만 생기는 이전 버전."""
+    target = app_path()
+    return target.with_name(target.name + ".bak")
+
+
+def old_path() -> Path:
+    """업데이트하는 동안만 잠깐 두는 이전 버전. 새 버전이 제대로 뜨면 지웁니다."""
+    target = app_path()
+    return target.with_name(target.name + ".old")
 
 
 def install_update(content: bytes) -> None:
-    """지금 파일을 .bak 로 남기고 새 내용으로 바꿉니다."""
-    script = script_path()
-    staged = script.with_name(script.name + ".new")
+    """지금 파일을 .old 로 옮겨 두고 새 내용으로 바꿉니다.
+
+    실행 중인 exe 는 지우거나 덮어쓸 수 없지만 이름은 바꿀 수 있어서 이렇게 합니다.
+    """
+    target, old = app_path(), old_path()
+    staged = target.with_name(target.name + ".new")
     try:
         staged.write_bytes(content)
-        shutil.copy2(script, backup_path())
-        os.replace(staged, script)
+        old.unlink(missing_ok=True)
+        os.replace(target, old)
+        try:
+            os.replace(staged, target)
+        except OSError:
+            os.replace(old, target)
+            raise
     except OSError as exc:
         try:
             staged.unlink()
         except OSError:
             pass
-        raise WidgetError(f"파일을 바꾸지 못했습니다. 폴더 쓰기 권한을 확인해 주세요.\n{exc}") from exc
+        raise WidgetError(f"파일을 바꾸지 못했습니다. 폴더 쓰기 권한을 확인하거나, "
+                          f"잠시 뒤 다시 해 주세요.\n{exc}") from exc
 
 
 def restore_backup() -> bool:
-    """업데이트를 취소합니다: .bak 를 다시 지금 파일로."""
+    """업데이트를 취소합니다: .old 를 다시 지금 파일로 (새 버전은 이미 꺼져 있어야 합니다)."""
     try:
-        shutil.copy2(backup_path(), script_path())
+        os.replace(old_path(), app_path())
         return True
     except OSError as exc:
         log_error(f"이전 버전으로 되돌리지 못했습니다: {exc}")
         return False
+
+
+def finish_update(keep_backup: bool) -> None:
+    """새 버전이 뜬 뒤 남은 .old 를 지우거나(기본) .bak 로 남깁니다.
+
+    이전 exe 가 완전히 꺼질 때까지는 지워지지 않으므로 잠시 다시 시도합니다.
+    """
+    old = old_path()
+    deadline = time.time() + 90
+    while old.exists() and time.time() < deadline:
+        try:
+            if keep_backup:
+                os.replace(old, backup_path())
+            else:
+                old.unlink()
+            return
+        except OSError:
+            time.sleep(1.5)
+    if old.exists():
+        log_error(f"이전 버전 파일을 지우지 못했습니다: {old}")
 
 
 def swap_with_backup() -> bool:
@@ -941,12 +1036,22 @@ def swap_with_backup() -> bool:
         return False
 
 
+def launch_command() -> list:
+    """이 위젯을 새로 띄우는 명령 (exe 또는 pythonw + .py)."""
+    if FROZEN:
+        return [str(app_path())]
+    return [str(python_runner()), str(app_path())]
+
+
 def launch_updated(marker: Path):
     """바뀐 파일로 위젯을 새로 띄웁니다. 새 위젯은 제대로 뜨면 marker 파일을 만듭니다."""
     env = dict(os.environ)
     env[UPDATE_MARKER_ENV] = str(marker)
-    script = script_path()
-    return subprocess.Popen([str(python_runner()), str(script)], cwd=str(script.parent), env=env,
+    env.pop(UPDATE_TEST_ENV, None)
+    if FROZEN:
+        # exe 가 자기 자신을 띄울 때, 새 exe 가 이 exe 의 임시 폴더를 물려받지 않게 합니다.
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return subprocess.Popen(launch_command(), cwd=str(app_path().parent), env=env,
                             creationflags=CREATE_NO_WINDOW)
 
 
@@ -963,14 +1068,35 @@ def report_started() -> None:
             log_error(f"업데이트 시작 표시를 남기지 못했습니다: {exc}")
 
 
-def manual_target():
-    """열 설명서: 이 버전의 PDF 가 위젯 폴더에 있으면 그 파일, 없으면 저장소의 최신 설명서 주소."""
-    local = script_path().parent / MANUAL_LOCAL.format(version=APP_VERSION)
+def manual_file():
+    """이 버전의 설명서 PDF 경로. 없으면 None (그때는 download_manual 로 받습니다).
+
+    exe 안의 설명서는 exe 가 꺼지면 사라지는 임시 폴더에 있어서, 설정 폴더로 복사해 엽니다.
+    """
+    local = app_path().parent / MANUAL_LOCAL.format(version=APP_VERSION)
     if local.is_file():
-        return str(local)
-    from urllib.parse import quote
-    return (f"https://github.com/{UPDATE_REPO}/blob/{UPDATE_BRANCH}/{UPDATE_DIR}/"
-            f"{quote(MANUAL_RELEASE)}")
+        return local
+    cached = config_dir() / MANUAL_LOCAL.format(version=APP_VERSION)
+    bundled = Path(getattr(sys, "_MEIPASS", "")) / MANUAL_RELEASE if FROZEN else None
+    if bundled and bundled.is_file():
+        try:
+            if not cached.is_file() or cached.stat().st_size != bundled.stat().st_size:
+                config_dir().mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(bundled, cached)
+            return cached
+        except OSError as exc:
+            log_error(f"설명서를 꺼내지 못했습니다: {exc}")
+    return cached if cached.is_file() else None
+
+
+def download_manual() -> Path:
+    """저장소의 최신 설명서를 서명된 목록과 대조해 받아 설정 폴더에 둡니다."""
+    manifest = fetch_manifest()
+    data = download_listed(manifest, MANUAL_RELEASE)
+    target = config_dir() / MANUAL_LOCAL.format(version=manifest["version"])
+    config_dir().mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
 
 
 # ------------------------------------------------------------------ 자동 채팅
@@ -1837,6 +1963,12 @@ class UsageWidget:
         self.root.after(HOVER_POLL_MS, self.hover_tick)
         threading.Thread(target=self.watch_credentials, daemon=True).start()
         report_started()
+        if old_path().exists():            # 방금 업데이트됐으면 이전 버전 파일을 정리합니다.
+            threading.Thread(target=finish_update,
+                             args=(bool(self.config.get("update_keep_backup")),), daemon=True).start()
+        self.test_autoinstall = os.environ.get(UPDATE_TEST_ENV) == "1"
+        if self.test_autoinstall:
+            self.next_update_check = 0
 
     # -- 모양 / 색 / 크기 ----------------------------------------------------
 
@@ -2054,6 +2186,9 @@ class UsageWidget:
         self.auto_update_var = tk.BooleanVar(value=bool(self.config.get("auto_update", True)))
         update_menu.add_checkbutton(label="새 버전이 있는지 자동으로 확인 (12시간마다)",
                                     variable=self.auto_update_var, command=self.toggle_auto_update)
+        self.keep_backup_var = tk.BooleanVar(value=bool(self.config.get("update_keep_backup")))
+        update_menu.add_checkbutton(label="업데이트할 때 이전 버전 남기기 (.bak)",
+                                    variable=self.keep_backup_var, command=self.toggle_keep_backup)
         if backup_path().is_file():
             update_menu.add_command(label="이전 버전으로 되돌리기", command=self.rollback_update)
         update_menu.add_separator()
@@ -2218,6 +2353,9 @@ class UsageWidget:
         else:
             self.update_available = version
         self.redraw()
+        if self.test_autoinstall and version:
+            self.install_update(confirm=False)
+            return
         if not manual:
             return
         if error:
@@ -2227,16 +2365,21 @@ class UsageWidget:
         else:
             messagebox.showinfo("업데이트 확인", f"최신 버전입니다. (지금 버전 {APP_VERSION})")
 
-    def install_update(self):
+    def toggle_keep_backup(self):
+        self.config["update_keep_backup"] = bool(self.keep_backup_var.get())
+        save_config(self.config)
+
+    def install_update(self, confirm=True):
         from tkinter import messagebox
         if self.update_busy:
             return
         version = self.update_available or "새"
-        if not messagebox.askyesno(
+        keep = ("지금 버전은 .bak 로 남아, 우클릭 → 업데이트 → 이전 버전으로 되돌리기 로 돌아갈 수 "
+                "있습니다." if self.config.get("update_keep_backup")
+                else "새 버전이 제대로 뜨지 않으면 자동으로 지금 버전으로 되돌립니다.")
+        if confirm and not messagebox.askyesno(
                 "업데이트", f"{version} 버전을 설치할까요?\n\n"
-                            "서명을 확인한 뒤 설치하고 위젯이 다시 시작됩니다.\n"
-                            "지금 파일은 .bak 로 남아, 우클릭 → 업데이트 → 이전 버전으로 되돌리기 "
-                            "로 돌아갈 수 있습니다."):
+                            f"서명을 확인한 뒤 설치하고 위젯이 다시 시작됩니다.\n{keep}"):
             return
         self.update_busy = True
         self.error = "새 버전을 받는 중…"
@@ -2362,9 +2505,10 @@ class UsageWidget:
         except Exception:
             log_error(traceback.format_exc())
             result = f"{stamp} 실패: 예기치 못한 오류"
-        self.root.after(0, self._chat_done, result, sent)
+        self.root.after(0, self._chat_done, result, sent, scheduled)
 
-    def _chat_done(self, result, sent):
+    def _chat_done(self, result, sent, scheduled=True):
+        from tkinter import messagebox
         self.chat_busy = False
         self.config["auto_chat_result"] = result
         save_config(self.config)
@@ -2372,6 +2516,13 @@ class UsageWidget:
         if sent:
             self.next_fetch = min(self.next_fetch, time.time() + 5)   # 새 5시간 창을 곧 보여줍니다.
         self.redraw()
+        if not scheduled:            # 직접 보낸 것은 결과를 바로 알려줍니다.
+            if sent:
+                messagebox.showinfo("자동 채팅", f"보냈습니다.\n\n{result}\n\n"
+                                               "5시간 창이 진행 중이 아니었다면 지금부터 5시간 창이 "
+                                               "시작됐고, 몇 초 뒤 위젯에 리셋 시간이 나타납니다.")
+            else:
+                messagebox.showwarning("자동 채팅", f"보내지 못했습니다.\n\n{result}")
 
     def send_chat_now(self):
         from tkinter import messagebox
@@ -2496,16 +2647,40 @@ class UsageWidget:
         win.focus_force()
 
     def open_manual(self):
-        from tkinter import messagebox
-        target = manual_target()
+        """설명서 PDF 를 이 PC 의 PDF 프로그램으로 엽니다. 없으면 저장소에서 받아 엽니다."""
+        local = manual_file()
+        if local:
+            self._open_pdf(local)
+            return
+        self.error = "설명서를 받는 중…"
+        self.redraw()
+        threading.Thread(target=self._manual_worker, daemon=True).start()
+
+    def _manual_worker(self):
         try:
-            if target.startswith("https://"):
-                import webbrowser
-                webbrowser.open(target)
-            else:
-                os.startfile(target)
+            path, problem = download_manual(), None
+        except urllib.error.URLError as exc:
+            path, problem = None, f"네트워크에 연결하지 못했습니다: {getattr(exc, 'reason', exc)}"
+        except (WidgetError, OSError, ValueError) as exc:
+            path, problem = None, str(exc)
+        self.root.after(0, self._manual_done, path, problem)
+
+    def _manual_done(self, path, problem):
+        from tkinter import messagebox
+        self.error = None
+        self.redraw()
+        if path:
+            self._open_pdf(path)
+        else:
+            messagebox.showerror("설명서", f"설명서를 받지 못했습니다.\n\n{problem}")
+
+    def _open_pdf(self, path):
+        from tkinter import messagebox
+        try:
+            os.startfile(str(path))
         except (OSError, AttributeError) as exc:
-            messagebox.showerror("설명서", f"설명서를 열지 못했습니다.\n{target}\n\n{exc}")
+            messagebox.showerror("설명서", f"설명서를 열지 못했습니다.\n{path}\n\n{exc}\n\n"
+                                         "PDF 를 볼 프로그램(Edge 등)이 있는지 확인해 주세요.")
 
     def _update_failed(self, message):
         from tkinter import messagebox
@@ -2885,10 +3060,16 @@ class UsageWidget:
 
         chat = self.config.get("auto_chat") or AUTO_CHAT_DEFAULT
         upcoming = next_chat_slot(chat, datetime.now()) if chat["mode"] != "off" else None
-        if upcoming:
-            day = "" if upcoming.date() == datetime.now().date() else "내일 "
-            paint.text(ox + pad, y, f"자동 채팅 · 다음 {day}{upcoming:%H:%M}", "regular", px(10),
-                       palette["dim"])
+        if upcoming or getattr(self, "chat_busy", False):
+            if getattr(self, "chat_busy", False):
+                line = "자동 채팅 · 보내는 중…"
+            else:
+                day = "" if upcoming.date() == datetime.now().date() else "내일 "
+                line = f"자동 채팅 · 다음 {day}{upcoming:%H:%M}"
+                last = " ".join(str(self.config.get("auto_chat_result") or "").split()[:2])
+                if last:
+                    line += f" · 최근 {last}"      # 예) 최근 12:00 보냄 / 12:00 건너뜀 / 12:00 실패:
+            paint.text(ox + pad, y, line.rstrip(":"), "regular", px(10), palette["dim"])
             y += px(15)
 
         if self.update_available:
@@ -3119,9 +3300,8 @@ def install_task(delay_seconds: int) -> bool:
     """로그온 시 실행되는 작업을 등록합니다. 지연 시간을 정확히 지킵니다."""
     if os.name != "nt":
         return False
-    runner, script = python_runner(), Path(__file__).resolve()
-    command = ["schtasks", "/create", "/f", "/tn", APP_NAME,
-               "/tr", f'"{runner}" "{script}"', "/sc", "onlogon"]
+    run = " ".join(f'"{part}"' for part in launch_command())
+    command = ["schtasks", "/create", "/f", "/tn", APP_NAME, "/tr", run, "/sc", "onlogon"]
     if delay_seconds > 0:
         command += ["/delay", f"{delay_seconds // 60:04d}:{delay_seconds % 60:02d}"]
     try:
@@ -3176,17 +3356,19 @@ def shortcut_disabled() -> bool:
 
 
 def install_shortcut(delay_seconds: int) -> Path:
-    runner, script = python_runner(), Path(__file__).resolve()
+    runner, *rest = launch_command()
+    folder = app_path().parent
     link, batch = startup_targets()
     link.parent.mkdir(parents=True, exist_ok=True)
-    arguments = f'"{script}"' + (f" --delay {delay_seconds}" if delay_seconds > 0 else "")
+    arguments = " ".join([*(f'"{part}"' for part in rest),
+                          *([f"--delay {delay_seconds}"] if delay_seconds > 0 else [])])
 
     # WindowStyle 은 1=일반, 3=최대화, 7=최소화. 7 이면 위젯이 보이지 않습니다.
     _out, error = powershell(
         f'$s = (New-Object -ComObject WScript.Shell).CreateShortcut("{link}"); '
         f'$s.TargetPath = "{runner}"; '
         f"$s.Arguments = '{arguments}'; "
-        f'$s.WorkingDirectory = "{script.parent}"; '
+        f'$s.WorkingDirectory = "{folder}"; '
         f'$s.Description = "Claude 사용량 위젯"; '
         f'$s.WindowStyle = 1; '
         f'$s.Save()'
@@ -3501,7 +3683,11 @@ def update_cli(check_only=False) -> int:
     except (WidgetError, OSError, ValueError) as exc:
         print(f"업데이트하지 못했습니다: {exc}")
         return 1
-    print(f"{version} 버전으로 바꿨습니다. 서명 확인 완료. 이전 파일: {backup_path()}")
+    keep = bool(load_config().get("update_keep_backup"))
+    if not FROZEN:            # 실행 중인 exe 가 아니면 .old 를 바로 정리할 수 있습니다.
+        finish_update(keep)
+    print(f"{version} 버전으로 바꿨습니다. 서명 확인 완료."
+          + (f" 이전 파일: {backup_path()}" if keep else ""))
     print("실행 중인 위젯이 있으면 종료했다가 다시 켜 주세요.")
     return 0
 
@@ -3515,6 +3701,33 @@ def parse_delay(argv) -> int:
             except ValueError:
                 pass
     return 0
+
+
+def offer_claude_install() -> None:
+    """exe 를 켰는데 Claude Code 가 없으면 설치를 안내합니다 (V12.6 까지는 bat 이 하던 일)."""
+    if claude_executable():
+        return
+    try:
+        from tkinter import Tk, messagebox
+        root = Tk()
+        root.withdraw()
+    except Exception:
+        return
+    intro = ("이 위젯은 Claude Code 의 로그인 정보로 사용량을 읽습니다.\n"
+             "그런데 이 PC 에 Claude Code 가 설치되어 있지 않습니다.\n\n")
+    if shutil.which("winget"):
+        if messagebox.askyesno("Claude 사용량 위젯", intro + "지금 설치할까요?\n"
+                               "(명령 창이 열리고 winget 으로 설치합니다)"):
+            subprocess.Popen(
+                ["cmd", "/k", "chcp 65001 >nul & winget install --id Anthropic.ClaudeCode -e "
+                 "--accept-source-agreements --accept-package-agreements & echo. & "
+                 "echo 설치가 끝나면 새 명령 창에서 claude 를 입력해 로그인한 뒤 위젯을 다시 켜 주세요."],
+                creationflags=CREATE_NEW_CONSOLE)
+    else:
+        messagebox.showinfo("Claude 사용량 위젯", intro + "PowerShell 에서 아래 명령으로 설치한 뒤 "
+                            "claude 를 한 번 실행해 로그인해 주세요.\n\n"
+                            "irm https://claude.ai/install.ps1 | iex")
+    root.destroy()
 
 
 def main() -> int:
@@ -3562,6 +3775,8 @@ def main() -> int:
         except Exception:
             pass
         return 1
+    if FROZEN:
+        offer_claude_install()
     try:
         UsageWidget(load_config()).run()
     except WidgetError as exc:
