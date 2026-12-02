@@ -8,6 +8,14 @@ Claude 사용량 위젯 (Windows / 표준 라이브러리 전용)
   https://api.anthropic.com/api/oauth/usage 를 주기적으로 호출하고,
   5시간 / 7일 사용률을 항상 위에 떠 있는 작은 창에 표시합니다.
 
+V12.6 에서 바뀐 점
+  - 자동 채팅: 5시간 창은 첫 메시지 때부터 시작되므로, 정해 둔 시각에 아주 짧은 메시지를
+    Claude Code(-p, Haiku, 도구 없음, 짧은 시스템 프롬프트)로 보내 창을 미리 시작시킵니다.
+    '매일 기준 시각부터 N시간마다' 또는 '직접 정한 시각' 중에서 고릅니다. 기본은 꺼짐.
+    5시간 창이 이미 진행 중이면 보내지 않습니다(설정으로 끌 수 있음). 우클릭 → 자동 채팅.
+  - 설명서 열기: 우클릭 → 설명서 열기. 위젯 폴더에 이 버전의 PDF 가 있으면 그 파일을,
+    없으면(업데이트로 코드만 바뀐 경우) 저장소의 최신 설명서를 브라우저로 엽니다.
+
 V12.5 에서 바뀐 점
   - 업데이트: 12시간마다 깃허브 공개 저장소(UPDATE_REPO)의 release 폴더에 새 버전이 있는지
     확인해 알려줍니다. 설치는 우클릭 → 새 버전 설치하기 를 눌렀을 때만 합니다.
@@ -58,6 +66,8 @@ V12 에서 바뀐 점
   - api.anthropic.com(사용량)과 raw.githubusercontent.com(업데이트 확인) 외에는 접속하지 않습니다.
     업데이트 확인 때 보내는 것은 위젯 버전뿐입니다. 사용량·토큰은 깃허브로 가지 않습니다.
   - 텔레메트리, 분석이 없습니다. 업데이트는 알림만 하고, 누를 때만 서명을 확인해 설치합니다.
+  - 자동 채팅을 켜지 않으면 Claude 에 메시지를 보내지 않습니다. 켜면 정한 시각에만
+    Claude Code 를 통해 짧은 메시지를 보냅니다(사용량을 아주 조금 씁니다).
 
 사용법
   python claude_usage_widget.py              위젯 실행
@@ -110,7 +120,7 @@ REFRESH_COMMAND = ("mcp", "list")
 REFRESH_TIMEOUT = 60      # 초. 갱신 명령을 이만큼 기다립니다.
 
 # 업데이트. 배포할 때 이 번호를 올리고 release_widget.py 로 서명해 올립니다.
-APP_VERSION = "12.5"
+APP_VERSION = "12.6"
 UPDATE_REPO = "SmileDao113/claude-usage-widget"   # 공개 저장소여야 합니다.
 UPDATE_BRANCH = "main"
 UPDATE_DIR = "release"
@@ -127,6 +137,22 @@ UPDATE_CHECK_EVERY = 12 * 3600   # 초. 자동 확인 간격.
 UPDATE_FIRST_DELAY = 60          # 초. 켜고 나서 첫 확인까지.
 UPDATE_START_TIMEOUT = 25        # 초. 새 버전이 이 안에 뜨지 않으면 이전 버전으로 되돌립니다.
 UPDATE_MAX_BYTES = 2_000_000
+# 설명서. 위젯 폴더에 이 버전의 PDF 가 없으면 저장소의 최신 설명서를 브라우저로 엽니다.
+MANUAL_LOCAL = "Claude_사용량_위젯_설명서_V{version}.pdf"
+MANUAL_RELEASE = "설명서.pdf"
+
+# 자동 채팅. 5시간 창은 첫 메시지를 보낸 때부터 시작되므로, 정한 시각에 아주 짧은 메시지를
+# 보내 창을 미리 시작시킵니다. 가장 가벼운 모델과 짧은 시스템 프롬프트로 사용량을 최소로 씁니다.
+AUTO_CHAT_MODEL = "haiku"
+AUTO_CHAT_SYSTEM = "Reply with one short word."
+AUTO_CHAT_DEFAULT = {"mode": "off", "start": "07:00", "every": 5,
+                     "times": ["07:00", "12:00", "17:00"], "skip_active": True, "message": "안녕"}
+AUTO_CHAT_GRACE = 30 * 60     # 초. 절전 등으로 예정 시각을 놓쳤을 때 이 안이면 늦게라도 보냅니다.
+AUTO_CHAT_TIMEOUT = 120       # 초.
+# 이 환경변수가 있으면 Claude Code 가 구독 대신 API 요금이나 클라우드로 보내 5시간 창이
+# 시작되지 않고 돈이 나갈 수 있어, 자동 채팅을 보낼 때만 빼고 실행합니다.
+AUTO_CHAT_STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                       "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 # 새 버전이 제대로 떴다는 표시를 남길 파일 경로를 이 환경변수로 넘깁니다.
 UPDATE_MARKER_ENV = "CLAUDE_WIDGET_UPDATE_MARKER"
 
@@ -214,7 +240,8 @@ def load_config() -> dict:
            "clear_text": "black", "text_outline": True,
            "ring_keys": ["five_hour", "seven_day"],
            "hover_open": True, "hover_distance": 16, "auto_login": True,
-           "auto_update": True}
+           "auto_update": True, "auto_chat": dict(AUTO_CHAT_DEFAULT),
+           "auto_chat_last": 0.0, "auto_chat_result": ""}
     path = config_dir() / "config.json"
     try:
         with open(path, encoding="utf-8") as fh:
@@ -233,6 +260,11 @@ def load_config() -> dict:
         cfg["card_scales"] = {}
     if not isinstance(cfg.get("ring_keys"), list):
         cfg["ring_keys"] = ["five_hour", "seven_day"]
+    cfg["auto_chat"] = clean_auto_chat(cfg.get("auto_chat"))
+    try:
+        cfg["auto_chat_last"] = float(cfg.get("auto_chat_last") or 0)
+    except (TypeError, ValueError):
+        cfg["auto_chat_last"] = 0.0
     cfg["interval"] = max(MIN_INTERVAL, int(cfg.get("interval") or DEFAULT_INTERVAL))
     try:
         cfg["alpha"] = max(MIN_ALPHA, min(1.0, float(cfg.get("alpha", 0.93))))
@@ -931,6 +963,140 @@ def report_started() -> None:
             log_error(f"업데이트 시작 표시를 남기지 못했습니다: {exc}")
 
 
+def manual_target():
+    """열 설명서: 이 버전의 PDF 가 위젯 폴더에 있으면 그 파일, 없으면 저장소의 최신 설명서 주소."""
+    local = script_path().parent / MANUAL_LOCAL.format(version=APP_VERSION)
+    if local.is_file():
+        return str(local)
+    from urllib.parse import quote
+    return (f"https://github.com/{UPDATE_REPO}/blob/{UPDATE_BRANCH}/{UPDATE_DIR}/"
+            f"{quote(MANUAL_RELEASE)}")
+
+
+# ------------------------------------------------------------------ 자동 채팅
+#
+# 예정 시각은 모두 이 PC 의 현지 시각입니다.
+#   interval : 매일 start 부터 every 시간마다 (그날 자정 전까지). 예) 07:00, 5 → 7·12·17·22시
+#   times    : 매일 정해 둔 시각들.
+
+def parse_hhmm(text):
+    """'7:05' → (7, 5). 잘못된 값이면 None."""
+    match = re.fullmatch(r"\s*(\d{1,2})\s*[:시]\s*(\d{1,2})?\s*분?\s*", str(text or ""))
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2) or 0)
+    return (hour, minute) if hour < 24 and minute < 60 else None
+
+
+def format_hhmm(hour_minute) -> str:
+    return f"{hour_minute[0]:02d}:{hour_minute[1]:02d}"
+
+
+def clean_auto_chat(value) -> dict:
+    """설정 파일의 자동 채팅 값을 검사해 빠지거나 잘못된 부분은 기본값으로 채웁니다."""
+    cfg = dict(AUTO_CHAT_DEFAULT)
+    if isinstance(value, dict):
+        cfg.update({k: v for k, v in value.items() if k in AUTO_CHAT_DEFAULT})
+    if cfg["mode"] not in ("off", "interval", "times"):
+        cfg["mode"] = "off"
+    start = parse_hhmm(cfg["start"])
+    cfg["start"] = format_hhmm(start) if start else AUTO_CHAT_DEFAULT["start"]
+    try:
+        cfg["every"] = max(1, min(24, int(cfg["every"])))
+    except (TypeError, ValueError):
+        cfg["every"] = AUTO_CHAT_DEFAULT["every"]
+    times = cfg["times"] if isinstance(cfg["times"], list) else []
+    cfg["times"] = sorted({format_hhmm(t) for t in map(parse_hhmm, times) if t})
+    cfg["skip_active"] = bool(cfg["skip_active"])
+    cfg["message"] = clean_chat_message(cfg["message"])
+    return cfg
+
+
+def clean_chat_message(text) -> str:
+    # 명령줄로 넘기므로 cmd 가 특별하게 해석하는 문자는 뺍니다.
+    text = re.sub(r'["%^&|<>\r\n\t]', " ", str(text or "")).strip()[:60]
+    return text or AUTO_CHAT_DEFAULT["message"]
+
+
+def daily_chat_times(cfg) -> list:
+    """하루 중 보낼 시각 목록 [(시, 분), ...]."""
+    if cfg["mode"] == "interval":
+        hour, minute = parse_hhmm(cfg["start"])
+        return [(h, minute) for h in range(hour, 24, cfg["every"])]
+    if cfg["mode"] == "times":
+        return [parse_hhmm(t) for t in cfg["times"]]
+    return []
+
+
+def chat_slots(cfg, start, end) -> list:
+    """start ~ end (현지 시각 datetime) 사이의 예정 시각들."""
+    from datetime import timedelta
+    times = daily_chat_times(cfg)
+    slots = []
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= end:
+        slots.extend(day.replace(hour=h, minute=m) for h, m in times)
+        day += timedelta(days=1)
+    return sorted(slot for slot in slots if start <= slot <= end)
+
+
+def due_chat_slot(cfg, now, last):
+    """지금 보내야 할 예정 시각. 놓친 지 AUTO_CHAT_GRACE 를 넘었거나 이미 보냈으면 None."""
+    from datetime import timedelta
+    slots = chat_slots(cfg, now - timedelta(seconds=AUTO_CHAT_GRACE), now)
+    slots = [slot for slot in slots if slot.timestamp() > last + 1]
+    return slots[-1] if slots else None
+
+
+def next_chat_slot(cfg, now):
+    from datetime import timedelta
+    slots = chat_slots(cfg, now + timedelta(seconds=1), now + timedelta(days=2))
+    return slots[0] if slots else None
+
+
+def five_hour_active(payload) -> bool:
+    """5시간 창이 지금 진행 중인지 (리셋 시각이 1분 넘게 남았는지)."""
+    for key, _label, _percent, reset in extract_gauges(payload):
+        if key == "five_hour":
+            return bool(reset and (reset - datetime.now(timezone.utc)).total_seconds() > 60)
+    return False
+
+
+def send_auto_chat(message) -> str:
+    """Claude Code 로 짧은 메시지를 한 번 보내고 답을 돌려줍니다. 실패하면 WidgetError."""
+    exe = claude_executable()
+    if not exe:
+        raise WidgetError("Claude Code 실행 파일을 찾지 못했습니다.")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in AUTO_CHAT_STRIP_ENV}
+    lean = ["--tools", "", "--system-prompt", AUTO_CHAT_SYSTEM, "--no-session-persistence",
+            "--strict-mcp-config", "--disable-slash-commands"]
+    config_dir().mkdir(parents=True, exist_ok=True)
+    for extra in (lean, []):     # 옛 Claude Code 가 모르는 옵션이면 기본 옵션만으로 다시
+        args = ["-p", clean_chat_message(message), "--model", AUTO_CHAT_MODEL, *extra,
+                "--output-format", "json"]
+        try:
+            proc = subprocess.run(cli_command(exe, *args), cwd=config_dir(), env=env,
+                                  capture_output=True, stdin=subprocess.DEVNULL,
+                                  timeout=AUTO_CHAT_TIMEOUT, creationflags=CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired as exc:
+            raise WidgetError("Claude Code 가 응답하지 않습니다.") from exc
+        except OSError as exc:
+            raise WidgetError(f"Claude Code 를 실행하지 못했습니다: {exc}") from exc
+        out = proc.stdout.decode("utf-8", "replace").strip()
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        if extra and proc.returncode != 0 and "unknown option" in (err + out).lower():
+            continue
+        try:
+            result = json.loads(out.splitlines()[-1]) if out else {}
+        except ValueError:
+            result = {}
+        if proc.returncode == 0 and isinstance(result, dict) and not result.get("is_error"):
+            return str(result.get("result") or "").strip()[:40]
+        detail = (result.get("result") if isinstance(result, dict) else None) or err or out
+        raise WidgetError(f"보내지 못했습니다: {str(detail)[:200]}")
+    raise WidgetError("보내지 못했습니다.")
+
+
 # ------------------------------------------------------------------ 응답 해석
 
 def parse_reset(value):
@@ -1613,6 +1779,8 @@ class UsageWidget:
         self.update_available = None   # 저장소에 올라온 더 새로운 버전 번호
         self.update_busy = False
         self.next_update_check = time.time() + UPDATE_FIRST_DELAY
+        self.chat_busy = False         # 자동 채팅을 보내는 중
+        self.chat_dialog = None
         self.updated_at = None
         self.next_fetch = 0.0
         self.backoff = 0
@@ -1892,6 +2060,19 @@ class UsageWidget:
         update_menu.add_command(label=f"지금 버전: {APP_VERSION}", state="disabled")
         menu.add_cascade(label="업데이트" + (" (새 버전 있음)" if self.update_available else ""),
                          menu=update_menu)
+
+        chat_menu = tk.Menu(menu, tearoff=0)
+        chat_menu.add_command(label=self.chat_status_text(), state="disabled")
+        if self.config.get("auto_chat_result"):
+            chat_menu.add_command(label=f"마지막: {self.config['auto_chat_result']}", state="disabled")
+        chat_menu.add_separator()
+        chat_menu.add_command(label="설정…", command=self.open_chat_settings)
+        chat_menu.add_command(label="지금 한 번 보내기", command=self.send_chat_now,
+                              state="disabled" if self.chat_busy else "normal")
+        if self.config["auto_chat"]["mode"] != "off":
+            chat_menu.add_command(label="자동 채팅 끄기", command=self.turn_off_chat)
+        menu.add_cascade(label="자동 채팅 (5시간 창 미리 시작)", menu=chat_menu)
+        menu.add_command(label="설명서 열기", command=self.open_manual)
         menu.add_separator()
         menu.add_cascade(label="표시 항목", menu=self.build_items_menu())
         menu.add_command(label="위치 초기화", command=self.reset_position)
@@ -2132,6 +2313,200 @@ class UsageWidget:
                             + ("원래대로 되돌렸습니다." if restored
                                else "되돌리지 못했습니다. 폴더의 .bak 파일을 확인해 주세요."))
 
+    # -- 자동 채팅 / 설명서 ----------------------------------------------------
+
+    def chat_status_text(self) -> str:
+        cfg = self.config["auto_chat"]
+        if cfg["mode"] == "off":
+            return "지금: 꺼짐"
+        if cfg["mode"] == "interval":
+            rule = f"매일 {cfg['start']}부터 {cfg['every']}시간마다"
+        else:
+            rule = "매일 " + ", ".join(cfg["times"])
+        upcoming = next_chat_slot(cfg, datetime.now())
+        return f"지금: {rule}" + (f" · 다음 {upcoming:%H:%M}" if upcoming else "")
+
+    def auto_chat_tick(self):
+        cfg = self.config["auto_chat"]
+        if cfg["mode"] == "off" or self.chat_busy:
+            return
+        slot = due_chat_slot(cfg, datetime.now(), self.config.get("auto_chat_last", 0.0))
+        if slot:
+            self.config["auto_chat_last"] = slot.timestamp()   # 먼저 적어 두어 두 번 보내지 않습니다.
+            save_config(self.config)
+            self.start_auto_chat(scheduled=True)
+
+    def start_auto_chat(self, scheduled):
+        self.chat_busy = True
+        threading.Thread(target=self._chat_worker, args=(scheduled,), daemon=True).start()
+
+    def _chat_worker(self, scheduled):
+        cfg = self.config["auto_chat"]
+        stamp = datetime.now().strftime("%H:%M")
+        sent = False
+        try:
+            active = False
+            if scheduled and cfg["skip_active"]:
+                try:
+                    active = five_hour_active(fetch_with_recovery())
+                except Exception as exc:          # 확인하지 못하면 그냥 보냅니다.
+                    log_error(f"자동 채팅 전 사용량 확인 실패: {exc}")
+            if active:
+                result = f"{stamp} 건너뜀 (5시간 창이 이미 진행 중)"
+            else:
+                reply = send_auto_chat(cfg["message"])
+                result = f"{stamp} 보냄" + (f" · 답: {reply}" if reply else "")
+                sent = True
+        except WidgetError as exc:
+            result = f"{stamp} 실패: {exc.args[0].splitlines()[0]}"
+        except Exception:
+            log_error(traceback.format_exc())
+            result = f"{stamp} 실패: 예기치 못한 오류"
+        self.root.after(0, self._chat_done, result, sent)
+
+    def _chat_done(self, result, sent):
+        self.chat_busy = False
+        self.config["auto_chat_result"] = result
+        save_config(self.config)
+        log_error(f"자동 채팅: {result}")
+        if sent:
+            self.next_fetch = min(self.next_fetch, time.time() + 5)   # 새 5시간 창을 곧 보여줍니다.
+        self.redraw()
+
+    def send_chat_now(self):
+        from tkinter import messagebox
+        if self.chat_busy:
+            return
+        if messagebox.askyesno("자동 채팅", "지금 짧은 메시지를 한 번 보낼까요?\n\n"
+                                         "5시간 창이 진행 중이 아니면 지금부터 5시간 창이 시작됩니다.\n"
+                                         "가장 가벼운 모델(Haiku)로 보내서 사용량은 아주 조금만 씁니다."):
+            self.start_auto_chat(scheduled=False)
+
+    def turn_off_chat(self):
+        self.config["auto_chat"]["mode"] = "off"
+        save_config(self.config)
+        self.redraw()
+
+    def open_chat_settings(self):
+        """자동 채팅 설정 창."""
+        tk = self.tk
+        from tkinter import messagebox
+        if self.chat_dialog is not None and self.chat_dialog.winfo_exists():
+            self.chat_dialog.lift()
+            return
+        cfg = dict(self.config["auto_chat"])
+        win = tk.Toplevel(self.root)
+        self.chat_dialog = win
+        win.title("자동 채팅 설정")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        font, small = (UI_FONT, 10), (UI_FONT, 9)
+        body = tk.Frame(win, padx=18, pady=14)
+        body.pack(fill="both")
+        tk.Label(body, justify="left", wraplength=400, font=small, fg="#555555", text=(
+            "5시간 사용 창은 첫 메시지를 보낸 때부터 시작됩니다. 정해 둔 시각에 아주 짧은 "
+            "메시지를 보내 창을 미리 시작시켜 두면, 일을 시작할 즈음 창이 리셋되어 손해가 "
+            "줄어듭니다. 가장 가벼운 모델(Haiku)로 보내 사용량은 아주 조금만 씁니다.\n"
+            "위젯이 켜져 있어야 보내집니다. PC 가 꺼져 있거나 절전 중이었으면, 30분 안에 "
+            "깨어났을 때만 늦게라도 보냅니다.")).pack(anchor="w")
+
+        mode = tk.StringVar(value=cfg["mode"])
+        start = tk.StringVar(value=cfg["start"])
+        every = tk.StringVar(value=str(cfg["every"]))
+        times = tk.StringVar(value=", ".join(cfg["times"]))
+        skip = tk.BooleanVar(value=cfg["skip_active"])
+        message = tk.StringVar(value=cfg["message"])
+        preview = tk.StringVar()
+
+        tk.Radiobutton(body, text="끄기", variable=mode, value="off", font=font).pack(anchor="w", pady=(10, 0))
+        tk.Radiobutton(body, text="기준 시각부터 몇 시간마다", variable=mode, value="interval",
+                       font=font).pack(anchor="w", pady=(4, 0))
+        row = tk.Frame(body)
+        row.pack(anchor="w", padx=26)
+        tk.Label(row, text="매일", font=font).pack(side="left")
+        tk.Entry(row, textvariable=start, width=6, font=font, justify="center").pack(side="left", padx=4)
+        tk.Label(row, text="부터", font=font).pack(side="left")
+        tk.Spinbox(row, from_=1, to=24, textvariable=every, width=3, font=font,
+                   justify="center").pack(side="left", padx=4)
+        tk.Label(row, text="시간마다 (그날 자정까지)", font=font).pack(side="left")
+        tk.Radiobutton(body, text="직접 정한 시각에", variable=mode, value="times",
+                       font=font).pack(anchor="w", pady=(6, 0))
+        row = tk.Frame(body)
+        row.pack(anchor="w", padx=26)
+        tk.Entry(row, textvariable=times, width=30, font=font).pack(side="left")
+        tk.Label(row, text="쉼표로 구분 (예: 07:00, 12:30)", font=small, fg="#777777").pack(side="left", padx=6)
+
+        tk.Checkbutton(body, text="5시간 창이 이미 진행 중이면 보내지 않기 (권장)", variable=skip,
+                       font=font).pack(anchor="w", pady=(10, 0))
+        row = tk.Frame(body)
+        row.pack(anchor="w", pady=(4, 0))
+        tk.Label(row, text="보낼 메시지", font=font).pack(side="left")
+        tk.Entry(row, textvariable=message, width=20, font=font).pack(side="left", padx=6)
+        tk.Label(body, textvariable=preview, font=(UI_FONT, 10, "bold"), fg="#B5532F", justify="left",
+                 wraplength=400).pack(anchor="w", pady=(10, 0))
+
+        def current():
+            new = {"mode": mode.get(), "start": start.get(), "every": every.get(),
+                   "times": [t for t in re.split(r"[,\s]+", times.get()) if t],
+                   "skip_active": skip.get(), "message": message.get()}
+            if new["mode"] == "interval":
+                if not parse_hhmm(new["start"]):
+                    return None, "기준 시각을 07:00 처럼 적어 주세요."
+                if not str(new["every"]).strip().isdigit() or not 1 <= int(new["every"]) <= 24:
+                    return None, "간격은 1~24 시간으로 적어 주세요."
+            if new["mode"] == "times":
+                bad = [t for t in new["times"] if not parse_hhmm(t)]
+                if bad:
+                    return None, f"시각을 읽지 못했습니다: {', '.join(bad)}  (07:00 처럼 적어 주세요)"
+                if not new["times"]:
+                    return None, "보낼 시각을 하나 이상 적어 주세요."
+            return clean_auto_chat(new), None
+
+        def refresh(*_args):
+            new, error = current()
+            if error:
+                preview.set(error)
+            elif new["mode"] == "off":
+                preview.set("자동 채팅을 보내지 않습니다.")
+            else:
+                preview.set("매일 보낼 시각: " + " · ".join(map(format_hhmm, daily_chat_times(new))))
+
+        for var in (mode, start, every, times):
+            var.trace_add("write", refresh)
+        refresh()
+
+        def save():
+            new, error = current()
+            if error:
+                messagebox.showwarning("자동 채팅 설정", error, parent=win)
+                return
+            self.config["auto_chat"] = new
+            self.config["auto_chat_last"] = time.time()   # 이미 지난 시각은 소급해서 보내지 않습니다.
+            save_config(self.config)
+            win.destroy()
+            self.redraw()
+
+        buttons = tk.Frame(body)
+        buttons.pack(anchor="e", pady=(14, 0))
+        tk.Button(buttons, text="저장", width=9, font=font, command=save).pack(side="left", padx=4)
+        tk.Button(buttons, text="취소", width=9, font=font, command=win.destroy).pack(side="left")
+        if self.anchor:
+            x, y = (int(v) for v in self.anchor)
+            win.geometry(f"+{max(0, x - 200)}+{max(0, y + 40)}")
+        win.focus_force()
+
+    def open_manual(self):
+        from tkinter import messagebox
+        target = manual_target()
+        try:
+            if target.startswith("https://"):
+                import webbrowser
+                webbrowser.open(target)
+            else:
+                os.startfile(target)
+        except (OSError, AttributeError) as exc:
+            messagebox.showerror("설명서", f"설명서를 열지 못했습니다.\n{target}\n\n{exc}")
+
     def _update_failed(self, message):
         from tkinter import messagebox
         self.update_busy = False
@@ -2312,6 +2687,7 @@ class UsageWidget:
         if (self.config.get("auto_update", True) and not self.update_busy
                 and time.time() >= self.next_update_check):
             self.check_update(manual=False)
+        self.auto_chat_tick()
         self.redraw()
         self.root.after(1000, self.tick)
 
@@ -2506,6 +2882,14 @@ class UsageWidget:
         if not self.gauges and not self.error:
             paint.text(ox + pad, y, "불러오는 중…", "regular", px(11), palette["dim"])
             y += px(20)
+
+        chat = self.config.get("auto_chat") or AUTO_CHAT_DEFAULT
+        upcoming = next_chat_slot(chat, datetime.now()) if chat["mode"] != "off" else None
+        if upcoming:
+            day = "" if upcoming.date() == datetime.now().date() else "내일 "
+            paint.text(ox + pad, y, f"자동 채팅 · 다음 {day}{upcoming:%H:%M}", "regular", px(10),
+                       palette["dim"])
+            y += px(15)
 
         if self.update_available:
             paint.text(ox + pad, y, f"새 버전 {self.update_available} · 우클릭 → 설치하기", "bold",
