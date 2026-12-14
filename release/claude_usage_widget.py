@@ -8,6 +8,18 @@ Claude 사용량 위젯 (Windows / 표준 라이브러리 전용)
   https://api.anthropic.com/api/oauth/usage 를 주기적으로 호출하고,
   5시간 / 7일 사용률을 항상 위에 떠 있는 작은 창에 표시합니다.
 
+V12.8 에서 바뀐 점
+  - 페이스 표시: 지금까지 시간이 얼마나 지났는지 막대와 링에 표시합니다.
+    우클릭 → 페이스 표시에서 연한 영역(기본)·선만·끄기 중 고릅니다.
+    카드에는 '5시간 중 1시간 48분'처럼 경과 시간과 사용 속도에 대한 한 줄 판정이 나옵니다.
+    리셋 전에 소진될 것 같으면 어느 항목이 언제쯤 소진될지도 보여줍니다.
+  - 세션별 사용량: 이 PC의 Claude Code·데스크톱 Code 탭 기록으로 선택한 창 안에서
+    세션별 비중을 추정합니다. 우클릭 → 세션별 사용량에서 기준 창·표시 개수·Claude 외 모델
+    표시 여부를 고릅니다. Claude 외 모델은 기본으로 숨깁니다.
+    웹·폰·다른 PC 기록은 빠지며, 비중은 실제 한도 차감량이 아니라 API 단가에 따른 추정치입니다.
+  - 상세 카드를 간결하게 바꿨습니다. 자동 채팅 줄과 '기준 · 우클릭 메뉴' 줄을 뺐습니다.
+    자동 채팅 상태는 우클릭 → 자동 채팅에서 봅니다. 세션 목록은 카드 아래쪽 화살표로 열고 닫습니다.
+
 V12.7 에서 바뀐 점
   - 프로그램 하나(ClaudeUsageWidget.exe)로 나옵니다. 파이썬·Pillow 설치가 필요 없습니다.
     이 .py 도 그대로 쓸 수 있고, .py 로 쓰면 업데이트도 .py 로 받습니다.
@@ -75,7 +87,11 @@ V12 에서 바뀐 점
   - 자격증명 파일에 쓰기를 하지 않습니다 (읽기 전용. 갱신은 Claude Code 가 합니다).
   - api.anthropic.com(사용량)과 raw.githubusercontent.com(업데이트 확인) 외에는 접속하지 않습니다.
     업데이트 확인 때 보내는 것은 위젯 버전뿐입니다. 사용량·토큰은 깃허브로 가지 않습니다.
-  - 텔레메트리, 분석이 없습니다. 업데이트는 알림만 하고, 누를 때만 서명을 확인해 설치합니다.
+  - 세션별 사용량은 이 PC의 Claude Code 기록(~/.claude/projects)과 데스크톱 세션 제목을
+    읽어 계산합니다. 토큰 수·모델명·제목을 쓰고, 대화 본문은 분석하거나 보관하지 않습니다.
+    집계에 필요한 시각·식별자와 제목이 없을 때 쓸 폴더 이름도 이 PC에서만 처리합니다.
+    세션 기록과 집계 결과는 어디에도 보내지 않으며, 이 기능에 새 네트워크 접속은 없습니다.
+  - 텔레메트리가 없습니다. 업데이트는 알림만 하고, 누를 때만 서명을 확인해 설치합니다.
   - 자동 채팅을 켜지 않으면 Claude 에 메시지를 보내지 않습니다. 켜면 정한 시각에만
     Claude Code 를 통해 짧은 메시지를 보냅니다(사용량을 아주 조금 씁니다).
 
@@ -85,6 +101,7 @@ V12 에서 바뀐 점
   python claude_usage_widget.py --find       로그인 정보 위치 진단
   python claude_usage_widget.py --keys       자격증명 파일 구조 진단 (값은 가림)
   python claude_usage_widget.py --dump       API 원본 응답 출력 (진단용)
+  python claude_usage_widget.py --sessions   이 PC의 최근 5시간·7일 세션 상위 10개 (오프라인)
   python claude_usage_widget.py --check-update   새 버전이 있는지만 확인
   python claude_usage_widget.py --update         새 버전을 받아 서명 확인 후 설치
   python claude_usage_widget.py --install-startup            윈도우 시작 시 자동 실행 등록
@@ -98,9 +115,11 @@ V12 에서 바뀐 점
   폴링 간격은 180초 미만으로 내리지 않도록 막아두었습니다.
 """
 
+import datetime as _su_dt
 import hashlib
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -111,8 +130,9 @@ import time
 import traceback
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 APP_NAME = "ClaudeUsageWidget"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -131,7 +151,7 @@ REFRESH_COMMAND = ("mcp", "list")
 REFRESH_TIMEOUT = 60      # 초. 갱신 명령을 이만큼 기다립니다.
 
 # 업데이트. 배포할 때 이 번호를 올리고 release_widget.py 로 서명해 올립니다.
-APP_VERSION = "12.7"
+APP_VERSION = "12.8"
 # exe 로 묶여 실행 중인지(PyInstaller). exe 면 exe 를, 아니면 이 .py 를 업데이트합니다.
 FROZEN = bool(getattr(sys, "frozen", False))
 EXE_NAME = "ClaudeUsageWidget.exe"
@@ -259,6 +279,8 @@ def load_config() -> dict:
            "design": "classic", "palette": None, "scales": {}, "card_scales": {},
            "clear_text": "black", "text_outline": True,
            "ring_keys": ["five_hour", "seven_day"],
+           "pace_style": "shade", "sessions_show": True, "sessions_window": "five_hour",
+           "sessions_count": 3, "sessions_other": False, "sessions_open": False,
            "hover_open": True, "hover_distance": 16, "auto_login": True,
            "auto_update": True, "update_keep_backup": False, "auto_chat": dict(AUTO_CHAT_DEFAULT),
            "auto_chat_last": 0.0, "auto_chat_result": ""}
@@ -280,6 +302,15 @@ def load_config() -> dict:
         cfg["card_scales"] = {}
     if not isinstance(cfg.get("ring_keys"), list):
         cfg["ring_keys"] = ["five_hour", "seven_day"]
+    if cfg["pace_style"] not in ("shade", "line", "off"):
+        cfg["pace_style"] = "shade"
+    if cfg["sessions_window"] not in ("five_hour", "seven_day"):
+        cfg["sessions_window"] = "five_hour"
+    if not isinstance(cfg["sessions_count"], int) or cfg["sessions_count"] not in (3, 5, 8):
+        cfg["sessions_count"] = 3
+    for key, default in (("sessions_show", True), ("sessions_other", False), ("sessions_open", False)):
+        if not isinstance(cfg[key], bool):
+            cfg[key] = default
     cfg["auto_chat"] = clean_auto_chat(cfg.get("auto_chat"))
     try:
         cfg["auto_chat_last"] = float(cfg.get("auto_chat_last") or 0)
@@ -1399,12 +1430,434 @@ def format_remaining(reset) -> str:
     return f"{minutes}분"
 
 
+FIVE_HOURS = 5 * 3600
+SEVEN_DAYS = 7 * 86400
+
+
+def window_seconds(key):
+    if "five_hour" in key or key == "session":
+        return FIVE_HOURS
+    if "seven_day" in key or "weekly" in key or key.startswith("scoped_"):
+        return SEVEN_DAYS
+    return None
+
+
+def pace_fraction(key, reset, now):
+    length = window_seconds(key)
+    if not length or not reset:
+        return None
+    elapsed = length - (reset - now).total_seconds()
+    return max(0.0, min(1.0, elapsed / length))
+
+
+def pace_caption(key, fraction):
+    """기본 문구와, 리셋 안내 옆이 좁을 때 쓸 짧은 문구."""
+    if window_seconds(key) == FIVE_HOURS:
+        hours, minutes = divmod(int(round(fraction * FIVE_HOURS, 6)) // 60, 60)
+        text = f"{hours}시간 {minutes}분" if hours else f"{minutes}분"
+        return f"5시간 중 {text}", text
+    day = min(7, int(fraction * 7) + 1)
+    return f"7일 중 {day}일째", f"{day}일째"
+
+
+def exhaustion_time(when, now):
+    local = when.astimezone()
+    days = (local.date() - now.astimezone().date()).days
+    if days == 0:
+        return f"{local:%H:%M}"
+    if days == 1:
+        return f"내일 {local:%H:%M}"
+    weekday = "월화수목금토일"[local.weekday()]
+    return f"{local.month}/{local.day}({weekday}) {local:%H:%M}"
+
+
+def pace_verdict(gauges, fractions, now):
+    """판정·색상·상세 안내. 리셋보다 늦게 소진되는 항목은 경고하지 않습니다."""
+    soonest = None
+    relaxed = True
+    for (key, label, percent, reset), f in zip(gauges, fractions):
+        if f is None:
+            continue
+        if percent >= 100:      # 이미 다 쓴 항목은 예상 대신 리셋 시각을 알려 줍니다.
+            remaining = format_remaining(reset)
+            return "한도에 도달했어요", "danger", (label, f" · {remaining} 후 리셋" if remaining else "")
+        if percent > f * 100 + 5:
+            relaxed = False
+        if f >= 0.05 and percent >= 5 and percent / f >= 100:
+            seconds = (100 - percent) * (f * window_seconds(key)) / percent
+            when = now + timedelta(seconds=seconds)
+            if when <= reset and (soonest is None or when < soonest[0]):
+                soonest = when, label
+    if soonest:
+        when, label = soonest
+        return "빠르게 쓰는 중", "warn", (label, f" · 이대로면 {exhaustion_time(when, now)} 소진 예상")
+    if relaxed:
+        return "순조로워요", "dim", None
+    return "조금 빠른 편이에요", "fg", None
+
+
+def compact_tokens(value):
+    for scale, unit in ((10**9, "B"), (10**6, "M"), (1000, "K")):
+        if value >= scale:
+            return f"{value / scale:.1f}".rstrip("0").rstrip(".") + unit
+    return str(value)
+
+
 def bar_color(percent: float) -> str:
     if percent >= 85:
         return DANGER
     if percent >= 60:
         return WARN
     return OK
+
+
+# ------------- 이 PC 세션별 사용량 (V12.8)
+# Incremental, read-only local usage estimates. No API, credentials or disk cache.
+
+
+class _UsageRecord(NamedTuple):
+    when: _su_dt.datetime
+    output: int
+    sid: str
+    input: int
+    write: int
+    read: int
+    cost: Optional[float]  # None identifies a non-Claude response, even at zero tokens.
+
+
+class _UsageFile(NamedTuple):
+    identity: tuple
+    size: int
+    mtime: int
+    offset: int  # first byte after the last complete line
+    records: dict
+    folders: dict
+    titles: dict
+
+
+class SessionUsageTracker:
+    """Publish immutable snapshots so a UI read never waits for a multi-GB scan."""
+
+    # USD per million input, output and cache-read tokens. The first rate in
+    # each family is also its fallback; a major alone is not a wildcard.
+    _rates = {
+        'fable': {(5, 2): (8, 40, .20), (5, 1): (10, 50, 1), (5,): (10, 50, 1)},
+        'opus': {(5, 5): (4, 20, .20), (5,): (5, 25, .50),
+                 (4, 8): (5, 25, .50), (4, 7): (5, 25, .50), (4, 6): (5, 25, .50)},
+        'sonnet': {(5, 5): (2, 10, .10), (5,): (2, 10, .20), (4, 6): (3, 15, .30)},
+        'haiku': {(5, 5): (.10, .50, .01), (4, 5): (1, 5, .10)},
+    }
+    _keys = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
+
+    def __init__(self, projects_dir=None, title_roots=None):
+        home = os.environ.get('USERPROFILE') or os.path.expanduser('~')
+        config = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(home, '.claude')
+        self._projects = os.fspath(projects_dir) if projects_dir is not None else os.path.join(config, 'projects')
+        if isinstance(title_roots, (str, os.PathLike)):
+            title_roots = [title_roots]
+        self._roots = None if title_roots is None else tuple(map(os.fspath, title_roots))
+        self._scan_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._files = {}
+        self._meta = {}
+        self._snapshot = (False, (), {}, 0, 0, 0.0)
+        self.last_error = None
+
+    @classmethod
+    def _rate(cls, model):
+        match = re.search(r'\b(fable|mythos|opus|sonnet|haiku)\b(?:[-. ](\d{1,2})\b(?:[-. ](\d{1,2})\b)?)?', model)
+        if not match:
+            return cls._rates['opus'][5, 5]
+        family, major, minor = match.groups()
+        rates = cls._rates['fable' if family == 'mythos' else family]
+        version = tuple(int(x) for x in (major, minor) if x)
+        return rates.get(version, next(iter(rates.values())))
+
+    @staticmethod
+    def _timestamp(value):
+        if isinstance(value, str):
+            try:
+                if value.endswith('Z'):
+                    value = value[:-1] + '+00:00'
+                when = _su_dt.datetime.fromisoformat(value)
+                if when.tzinfo is not None:
+                    return when.astimezone(_su_dt.timezone.utc)
+            except (ValueError, OverflowError):
+                pass
+        return None
+
+    @staticmethod
+    def _text(value):
+        return value.strip() if isinstance(value, str) else ''
+
+    @staticmethod
+    def _keep(records, key, item):
+        previous = records.get(key)
+        if previous is None or item[:2] > previous[:2]:  # timestamp, then output
+            records[key] = item
+
+    @classmethod
+    def _assistant(cls, row, sid, cutoff, records):
+        msg = row.get('message')
+        if not isinstance(msg, dict) or not isinstance(msg.get('usage'), dict):
+            return
+        mid = cls._text(msg.get('id'))
+        key = ('msg', mid) if mid else ('req', cls._text(row.get('requestId')))
+        model = cls._text(msg.get('model')).lower()
+        when = cls._timestamp(row.get('timestamp'))
+        if not key[1] or model == '<synthetic>' or when is None or when < cutoff:
+            return
+        usage = msg['usage']
+        counts = tuple(usage.get(k, 0) for k in cls._keys)
+        if not any(k in usage for k in cls._keys) or not all(type(n) is int and 0 <= n < 2**63 for n in counts):
+            return
+        inp, out, write, read = counts
+        split = usage.get('cache_creation')
+        hour = 0
+        if isinstance(split, dict):
+            short = split.get('ephemeral_5m_input_tokens', 0)
+            long = split.get('ephemeral_1h_input_tokens', 0)
+            if all(type(n) is int and 0 <= n < 2**63 for n in (short, long)):
+                if 'cache_creation_input_tokens' not in usage:
+                    write = short + long
+                if long <= write:
+                    hour = long
+        cost = None
+        if model.startswith('claude-'):
+            price_in, price_out, price_read = cls._rate(model)
+            # Unattributed writes, including older logs without a split, use 5m.
+            cost = (price_in * (inp + 1.25 * (write - hour) + 2 * hour)
+                    + price_out * out + price_read * read) / 1_000_000
+        cls._keep(records, key, _UsageRecord(when, out, sid, inp, write, read, cost))
+
+    @staticmethod
+    def _is_link(entry):
+        if entry.is_symlink():
+            return True
+        is_junction = getattr(entry, 'is_junction', None)
+        if is_junction is not None:
+            return is_junction()
+        # Python 3.8~3.11에서도 Windows 정션을 따라가지 않습니다.
+        return (os.name == 'nt' and
+                bool(getattr(entry.stat(follow_symlinks=False), 'st_file_attributes', 0) & 0x400))
+
+    @staticmethod
+    def _paths(root, metadata=False):
+        # Do not follow links or junctions out of a local log tree. Propagate
+        # traversal errors rather than silently publishing a partial snapshot.
+        pending = [root]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if SessionUsageTracker._is_link(entry):
+                        continue
+                    if entry.is_dir():
+                        pending.append(entry.path)
+                    elif entry.is_file():
+                        name = entry.name.lower()
+                        if metadata:
+                            if name.startswith('local_') and name.endswith('.json'):
+                                yield entry.path
+                        elif name.endswith('.jsonl'):
+                            yield entry.path
+
+    def _title_roots(self):
+        if self._roots is not None:
+            yield from self._roots
+            return
+        local = os.environ.get('LOCALAPPDATA')
+        if local:
+            parent = os.path.join(local, 'Claude-Data')
+            if os.path.isdir(parent):
+                with os.scandir(parent) as profiles:
+                    for entry in profiles:
+                        if not self._is_link(entry) and entry.is_dir():
+                            yield os.path.join(entry.path, 'claude-code-sessions')
+        roaming = os.environ.get('APPDATA')
+        if roaming:
+            yield os.path.join(roaming, 'Claude', 'claude-code-sessions')
+
+    def _metadata(self):
+        cache = {}
+        for root in self._title_roots():
+            if not os.path.isdir(root):
+                continue
+            for path in self._paths(root, metadata=True):
+                mtime = os.stat(path).st_mtime_ns
+                old = self._meta.get(path)
+                if old and mtime == old[0]:
+                    cache[path] = old
+                    continue
+                try:
+                    with open(path, 'rb') as stream:
+                        data = json.load(stream)
+                except (ValueError, RecursionError):  # Desktop may be writing it
+                    if old:
+                        cache[path] = old
+                    continue
+                if isinstance(data, dict):
+                    cache[path] = (mtime, self._text(data.get('cliSessionId')), self._text(data.get('title')))
+        return cache
+
+    @staticmethod
+    def _identity(stat):
+        return (stat.st_dev, stat.st_ino, getattr(stat, 'st_birthtime_ns', None))
+
+    def _read_file(self, path, stat, cutoff):
+        identity = self._identity(stat)
+        size, mtime = stat.st_size, stat.st_mtime_ns
+        old = self._files.get(path)
+        if old and (identity != old.identity or size < old.size or
+                    (size == old.size and mtime != old.mtime)):
+            old = None
+        if old and size == old.size:
+            if all(r.when >= cutoff for r in old.records.values()):
+                return old
+            return old._replace(records={k: r for k, r in old.records.items() if r.when >= cutoff})
+
+        offset = old.offset if old else 0
+        records = {k: r for k, r in old.records.items() if r.when >= cutoff} if old else {}
+        titles = old.titles.copy() if old else {}
+        folders = old.folders.copy() if old else {}
+        with open(path, 'rb', buffering=1024 * 1024) as stream:
+            if self._identity(os.fstat(stream.fileno())) != identity:
+                raise OSError('log replaced during scan')
+            stream.seek(offset)
+            while offset < size:
+                raw = stream.readline(size - offset)
+                if not raw.endswith(b'\n'):
+                    if offset + len(raw) < size:
+                        raise OSError('log truncated during scan')
+                    break  # do not commit the tail, even if it is valid JSON
+                offset += len(raw)
+                # As in the probe, prefilter bytes, then verify the TOP-LEVEL
+                # type. Never inspect message content or retain transcript rows.
+                if (b'"assistant"' not in raw and b'"summary"' not in raw
+                        and b'"custom' not in raw
+                        and (folders or b'"cwd"' not in raw)):
+                    continue
+                try:
+                    row = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                sid = self._text(row.get('sessionId'))
+                cwd = self._text(row.get('cwd'))
+                if cwd:
+                    folder = ntpath.basename(ntpath.normpath(cwd))
+                    if folder:
+                        folders.setdefault(sid, folder)
+                kind = row.get('type')
+                if kind == 'assistant' and sid:
+                    self._assistant(row, sid, cutoff, records)
+                elif kind in ('summary', 'custom-title', 'customTitle'):
+                    title = self._text(row.get('summary') if kind == 'summary' else
+                                       row.get('customTitle') or row.get('title'))
+                    if title:
+                        when = self._timestamp(row.get('timestamp'))
+                        rank = (when.timestamp() if when else stat.st_mtime, offset)
+                        if rank >= titles.get(sid, ((), ''))[0]:
+                            titles[sid] = (rank, title)
+        return _UsageFile(identity, size, mtime, offset, records, folders, titles)
+
+    def _scan(self, started):
+        cutoff = _su_dt.datetime.now(_su_dt.timezone.utc) - _su_dt.timedelta(days=8)
+        threshold = cutoff.timestamp()
+        files, best, titles, folders = {}, {}, {}, {}
+        if self._files or os.path.isdir(self._projects):
+            for path in sorted(self._paths(self._projects), key=lambda p: (p.count(os.sep), p)):
+                # DirEntry.stat() returns zero inode numbers on Windows.
+                stat = os.stat(path)
+                if stat.st_mtime < threshold and path not in self._files:
+                    continue
+                state = self._read_file(path, stat, cutoff)
+                if stat.st_mtime < threshold and not state.records:
+                    continue
+                files[path] = state
+                # Per-file winners allow truncation/deletion to uncover a prior
+                # copy elsewhere. No need to reread any of those other files.
+                for key, record in state.records.items():
+                    self._keep(best, key, record)
+                # Summary and cwd lines can lack sessionId. Prefer the sole
+                # actual session in the file, even when the log was renamed.
+                owner = ''
+                if '' in state.titles or '' in state.folders:
+                    ids = {r.sid for r in state.records.values()}
+                    parts = os.path.normpath(path).split(os.sep)
+                    if len(ids) == 1:
+                        owner = next(iter(ids))
+                    elif 'subagents' in parts:
+                        owner = parts[parts.index('subagents') - 1]
+                    else:
+                        owner = os.path.splitext(parts[-1])[0]
+                for sid, folder in state.folders.items():
+                    folders.setdefault(sid or owner, folder)
+                for sid, candidate in state.titles.items():
+                    sid = sid or owner
+                    if sid not in titles or candidate[0] > titles[sid][0]:
+                        titles[sid] = candidate
+        names = {sid: f'{folder} · {sid[:8]}' for sid, folder in folders.items()}
+        names.update({sid: value[1] for sid, value in titles.items()})
+        meta = self._metadata()
+        for _, sid, title in sorted(meta.values()):
+            if sid and title:
+                names[sid] = ' '.join(title.split())
+        snapshot = (True, tuple(best.values()), names, len(files),
+                    sum(f.size for f in files.values()), time.perf_counter() - started)
+        with self._lock:
+            self._files, self._meta, self._snapshot = files, meta, snapshot
+
+    def refresh(self) -> None:
+        """Serialize scans; an I/O failure leaves all published state and cursors intact."""
+        with self._scan_lock:
+            try:
+                self._scan(time.perf_counter())
+            except Exception:
+                self.last_error = traceback.format_exc()
+            else:
+                self.last_error = None
+
+    def summary(self, start, end, include_other=False, limit=None) -> dict:
+        """Inclusive aware window. files/bytes describe indexed logs, not the latest delta."""
+        with self._lock:
+            ready, records, names, count, size, elapsed = self._snapshot
+        sessions, other_ids = {}, set()
+        other_tokens = 0
+        for item in records:
+            if not start <= item.when <= end:
+                continue
+            sid = item.sid
+            tokens = item.input + item.output + item.write + item.read
+            if item.cost is None:
+                other_ids.add(sid)
+                other_tokens += tokens
+                if not include_other:
+                    continue
+            if sid not in sessions:
+                sessions[sid] = dict(id=sid, title=names.get(sid, sid[:8]), cost=0.0, share=0.0,
+                                     tokens=0, input=0, output=0, cache_write=0, cache_read=0,
+                                     other_tokens=0, last=item.when)
+            row = sessions[sid]
+            row['last'] = max(row['last'], item.when)
+            if item.cost is None:
+                row['other_tokens'] += tokens
+            else:
+                row['cost'] += item.cost
+                row['tokens'] += tokens
+                row['input'] += item.input
+                row['output'] += item.output
+                row['cache_write'] += item.write
+                row['cache_read'] += item.read
+        ordered = sorted(sessions.values(), key=lambda r: (-r['cost'], -r['other_tokens'], r['id']))
+        total = sum((r['cost'] for r in ordered), 0.0)
+        if total:
+            for row in ordered:
+                row['share'] = row['cost'] / total
+        return dict(ready=ready, sessions=ordered[:limit], total_cost=total,
+                    total_tokens=sum(r['tokens'] for r in ordered),
+                    other=dict(sessions=len(other_ids), tokens=other_tokens),
+                    files=count, bytes=size, scan_seconds=elapsed)
 
 
 # --------------------------------------------------------------------- 디자인
@@ -1508,12 +1961,16 @@ def gauge_color(palette, percent, index=0):
     return palette["accent2"] if index else palette["accent"]
 
 
+def ring_start(sweep):
+    return -90 if sweep >= 360 else 90 + (360 - sweep) / 2
+
+
 def ring_parts(sweep, caps, segments, fraction):
     """링을 이루는 호 목록: (시작, 각도, 채워졌는지, 끝을 둥글게 할지).
 
     각도는 3시 방향이 0도이고 시계 방향으로 늘어납니다.
     """
-    start = -90 if sweep >= 360 else 90 + (360 - sweep) / 2
+    start = ring_start(sweep)
     if segments:
         step = sweep / segments
         gap = min(step * 0.35, 4)
@@ -1547,6 +2004,21 @@ def wrap_text(text, font, width):
     return lines
 
 
+def ellipsize(text, font, width):
+    """현재 글꼴의 실제 너비를 재서 제목 끝을 줄입니다."""
+    text = " ".join(text.split())
+    if font.getlength(text) <= width:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if font.getlength(text[:mid] + "…") <= width:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + "…"
+
+
 class Painter:
     """위젯 한 장면. 그릴 것을 목록으로 모아 두었다가 바뀌었을 때만 실제로 그립니다.
 
@@ -1568,12 +2040,37 @@ class Painter:
     def disc(self, cx, cy, radius):
         self.ops.append(("disc", cx, cy, radius))
 
-    def bar(self, x0, y0, x1, y1, fraction, color):
-        self.ops.append(("bar", x0, y0, x1, y1, fraction, color))
+    @staticmethod
+    def _pace_position(f, length):
+        # 1초마다 장면을 비교하므로, 실제 그리는 해상도보다 작은 변화는 무시합니다.
+        steps = max(1, round(length * SUPERSAMPLE))
+        return round(f * steps) / steps if f is not None else None
 
-    def ring(self, cx, cy, r_mid, thickness, fraction, color, layout):
-        self.ops.append(("ring", cx, cy, r_mid, thickness, fraction, color,
-                         layout.get("sweep", 360), layout.get("caps"), layout.get("segments", 0)))
+    def bar(self, x0, y0, x1, y1, fraction, color, style="off", pace=None):
+        f = self._pace_position(pace, x1 - x0)
+        op = ("bar", x0, y0, x1, y1, fraction, color)
+        self.ops.append(op + (f,) if style == "shade" and f is not None and f > fraction else op)
+        if style == "line" and f is not None:
+            self._tick(x0 + (x1 - x0) * f, (y0 + y1) / 2, 0, 1, y1 - y0)
+
+    def ring(self, cx, cy, r_mid, thickness, fraction, color, layout, style="off", pace=None):
+        sweep = layout.get("sweep", 360)
+        f = self._pace_position(pace, r_mid * math.radians(sweep))
+        op = ("ring", cx, cy, r_mid, thickness, fraction, color,
+              sweep, layout.get("caps"), layout.get("segments", 0))
+        self.ops.append(op + (f,) if style == "shade" and f is not None and f > fraction else op)
+        if style == "line" and f is not None:
+            angle = math.radians(ring_start(sweep) + sweep * f)
+            dx, dy = math.cos(angle), math.sin(angle)
+            self._tick(cx + r_mid * dx, cy + r_mid * dy, dx, dy, thickness)
+
+    def _tick(self, x, y, dx, dy, thickness):
+        reach = thickness * 0.75
+        self.ops.append(("tick", x - reach * dx, y - reach * dy, x + reach * dx, y + reach * dy,
+                         max(1.5, thickness * 0.23)))
+
+    def chevron(self, cx, cy, span, up):
+        self.ops.append(("chevron", cx, cy, span, up))
 
     def dot(self, cx, cy, radius, color):
         self.ops.append(("dot", cx, cy, radius, color))
@@ -1612,6 +2109,8 @@ class Painter:
         def box(cx, cy, radius):
             return [(cx - radius) * k, (cy - radius) * k, (cx + radius) * k, (cy + radius) * k]
 
+        # 배경이 옅어진 정도(0 = 불투명 배경, 1 = 거의 투명).
+        clear = max(0.0, min(1.0, (0.85 - self.bg_alpha) / 0.6))
         for op in self.ops:
             kind = op[0]
             if kind == "card":
@@ -1624,20 +2123,42 @@ class Painter:
                 draw.ellipse(box(cx, cy, radius), fill=rgb(palette["bg"]) + (back,),
                              outline=rgb(palette["line"]) + (back,), width=k)
             elif kind == "bar":
-                _, x0, y0, x1, y1, fraction, color = op
+                _, x0, y0, x1, y1, fraction, color, *shade = op
                 radius = (y1 - y0) * k / 2
                 draw.rounded_rectangle([x0 * k, y0 * k, x1 * k, y1 * k], radius=radius,
                                        fill=rgb(palette["track"]) + (255,))
-                if fraction > 0:
-                    right = x0 + max(y1 - y0, (x1 - x0) * min(1.0, fraction))
+                layers = [(fraction, color)]
+                if shade:
+                    layers.insert(0, (shade[0], mix(color, palette["track"], 0.62)))
+                for amount, ink in layers:
+                    if amount <= 0:
+                        continue
+                    right = x0 + max(y1 - y0, (x1 - x0) * min(1.0, amount))
                     draw.rounded_rectangle([x0 * k, y0 * k, right * k, y1 * k], radius=radius,
-                                           fill=rgb(color) + (255,))
+                                           fill=rgb(ink) + (255,))
+            elif kind == "tick":
+                _, x0, y0, x1, y1, weight = op
+                points = (x0 * k, y0 * k, x1 * k, y1 * k)
+                # 투명 배경과 밝은 채움 위에서도 보이도록 반대 명도의 가는 테두리를 둡니다.
+                draw.line(points, fill=rgb(palette["halo"]), width=round(weight * 1.9 * k))
+                draw.line(points, fill=rgb(palette["fg"]), width=round(weight * k))
             elif kind == "ring":
-                _, cx, cy, r_mid, thickness, fraction, color, sweep, caps, segments = op
+                _, cx, cy, r_mid, thickness, fraction, color, sweep, caps, segments, *shade = op
                 outer = box(cx, cy, r_mid + thickness / 2)   # PIL 은 선을 상자 안쪽으로 그립니다.
                 line = max(1, round(thickness * k))
-                for start, extent, lit, round_ends in ring_parts(sweep, caps, segments, fraction):
-                    fill = rgb(color if lit else palette["track"]) + (255,)
+                parts = ring_parts(sweep, caps, segments, fraction)
+                inks = [color if part[2] else palette["track"] for part in parts]
+                if shade:
+                    tint = mix(color, palette["track"], 0.62)
+                    if segments:
+                        for i in range(round(shade[0] * segments)):
+                            if not parts[i][2]:
+                                inks[i] = tint
+                    else:
+                        parts.insert(1, (ring_start(sweep), sweep * shade[0], False, caps == "round"))
+                        inks.insert(1, tint)
+                for (start, extent, _, round_ends), ink in zip(parts, inks):
+                    fill = rgb(ink) + (255,)
                     if extent >= 360:
                         draw.ellipse(outer, outline=fill, width=line)
                     else:
@@ -1647,6 +2168,17 @@ class Painter:
                             rad = math.radians(angle)
                             draw.ellipse(box(cx + r_mid * math.cos(rad), cy + r_mid * math.sin(rad),
                                              thickness / 2), fill=fill)
+            elif kind == "chevron":
+                _, cx, cy, span, up = op
+                dx = span / 2
+                dy = span / 4 * (-1 if up else 1)
+                points = [((cx - dx) * k, (cy - dy) * k), (cx * k, (cy + dy) * k),
+                          ((cx + dx) * k, (cy - dy) * k)]
+                weight = max(1.5, span * 0.19)
+                ink = self.clear_style(clear, "bold", palette["fg"])[1]
+                if self.outline and clear > 0:
+                    draw.line(points, fill=self.outline_color(), width=round(weight * 2.25 * k), joint="curve")
+                draw.line(points, fill=ink, width=round(weight * k), joint="curve")
             elif kind == "dot":
                 _, cx, cy, radius, color = op
                 draw.ellipse(box(cx, cy, radius), fill=rgb(color) + (255,))
@@ -1654,8 +2186,6 @@ class Painter:
         # 미리 곱한 알파(RGBa)로 줄여야 반투명 가장자리에 검은 테가 생기지 않습니다.
         image.alpha_composite(shapes.convert("RGBa").reduce(k).convert("RGBA"))
 
-        # 배경이 옅어진 정도(0 = 불투명 배경, 1 = 거의 투명).
-        clear = max(0.0, min(1.0, (0.85 - self.bg_alpha) / 0.6))
         for op in self.ops:
             if op[0] == "text":
                 self._text(image, clear, *op[1:])
@@ -1683,6 +2213,9 @@ class Painter:
         target = "#D6D6D6" if dim else "#FFFFFF"
         return kind, mix(color, target, clear), clear * 0.7, "#000000"
 
+    def outline_color(self):
+        return {"black": "#FFFFFF", "white": "#000000"}.get(self.clear_text, self.palette["halo"])
+
     def _text(self, image, clear, x, y, text, kind, size, color, anchor):
         kind, color, halo, halo_color = self.clear_style(clear, kind, color)
         font = get_font(kind, size)
@@ -1700,9 +2233,7 @@ class Painter:
             edge = Image.new("L", (width, height), 0)
             ImageDraw.Draw(edge).text((pad - left, pad - top), text, font=font, fill=255,
                                       anchor=anchor, stroke_width=stroke, stroke_fill=255)
-            outline_color = {"black": "#FFFFFF", "white": "#000000"}.get(
-                self.clear_text, self.palette["halo"])
-            layers.append((edge.point(lambda v: round(v * min(1.0, clear * 2))), outline_color))
+            layers.append((edge.point(lambda v: round(v * min(1.0, clear * 2))), self.outline_color()))
         elif halo > 0:   # 배경이 옅을수록 글자 뒤에 은은한 번짐을 깔아 어떤 바탕화면에서도 읽히게
             glow = mask.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(2.6))
             layers.append((glow.point(lambda v: min(255, round(v * 1.6 * halo))), halo_color))
@@ -1898,6 +2429,9 @@ class UsageWidget:
         self.config = config
         self.gauges = []           # 표시할 항목 (숨긴 항목 제외)
         self.all_gauges = []       # 원형 표시 항목을 고를 때 쓰는 전체 목록
+        self.session_summary = None
+        self._session_request = None
+        self._session_wake = threading.Event()
         self.error = None
         self.login_needed = False
         self.login_opened = False
@@ -1924,6 +2458,9 @@ class UsageWidget:
         self.ring_center = None    # 원의 중심 (화면 좌표)
         self.ring_radius = 0
         self.card_rect = None      # 열린 상세 카드 (화면 좌표)
+        self.sessions_rect = None  # 세션 목록을 여닫는 행 (화면 좌표)
+        self.sessions_press = None
+        self.sessions_click_xy = None
         self.last_scene = None
         self.photo = None
         self.layered = None
@@ -1958,6 +2495,7 @@ class UsageWidget:
         self.redraw()
         if self.anchor and not point_on_screen(*self.anchor):
             self.reset_position()  # 모니터 구성이 바뀌어 화면 밖에 있으면 되돌립니다.
+        self.start_session_tracking()
         self.request_fetch()
         self.root.after(1000, self.tick)
         self.root.after(HOVER_POLL_MS, self.hover_tick)
@@ -2148,6 +2686,13 @@ class UsageWidget:
                                    variable=self.outline_var, command=self.toggle_outline)
         menu.add_cascade(label="배경 투명도", menu=alpha_menu)
 
+        pace_menu = tk.Menu(menu, tearoff=0)
+        self.pace_var = tk.StringVar(value=self.config["pace_style"])
+        for style, label in (("shade", "연한 영역"), ("line", "선만"), ("off", "끄기")):
+            pace_menu.add_radiobutton(label=label, value=style, variable=self.pace_var,
+                                      command=lambda: self.set_display_option("pace_style", self.pace_var.get()))
+        menu.add_cascade(label="페이스 표시", menu=pace_menu)
+        menu.add_cascade(label="세션별 사용량", menu=self.build_sessions_menu())
         menu.add_cascade(label="원형에 표시할 항목", menu=self.build_ring_menu())
         self.hover_var = tk.BooleanVar(value=bool(self.config.get("hover_open", True)))
         menu.add_checkbutton(label="원형: 마우스를 가까이 대면 상세 보기",
@@ -2212,6 +2757,38 @@ class UsageWidget:
         menu.add_cascade(label="표시 항목", menu=self.build_items_menu())
         menu.add_command(label="위치 초기화", command=self.reset_position)
         menu.add_command(label="종료", command=self.quit)
+        return menu
+
+    def set_display_option(self, key, value):
+        self.config[key] = value
+        save_config(self.config)
+        if key in ("sessions_show", "sessions_window", "sessions_other"):
+            self.request_session_summary()
+        self.redraw()
+
+    def build_sessions_menu(self):
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0)
+        self.sessions_show_var = tk.BooleanVar(value=self.config["sessions_show"])
+        self.sessions_open_var = tk.BooleanVar(value=self.config["sessions_open"])
+        self.sessions_window_var = tk.StringVar(value=self.config["sessions_window"])
+        self.sessions_count_var = tk.IntVar(value=self.config["sessions_count"])
+        self.sessions_other_var = tk.BooleanVar(value=self.config["sessions_other"])
+        menu.add_checkbutton(label="보기", variable=self.sessions_show_var,
+                             command=lambda: self.set_display_option("sessions_show", self.sessions_show_var.get()))
+        menu.add_checkbutton(label="목록 펼치기", variable=self.sessions_open_var,
+                             command=lambda: self.set_display_option("sessions_open", self.sessions_open_var.get()))
+        menu.add_separator()
+        for key in ("five_hour", "seven_day"):
+            menu.add_radiobutton(label=f"기준: {LABELS[key]} 창", value=key, variable=self.sessions_window_var,
+                                 command=lambda k=key: self.set_display_option("sessions_window", k))
+        menu.add_separator()
+        for n in (3, 5, 8):
+            menu.add_radiobutton(label=f"표시 개수 {n}", value=n, variable=self.sessions_count_var,
+                                 command=lambda count=n: self.set_display_option("sessions_count", count))
+        menu.add_separator()
+        menu.add_checkbutton(label="GPT 등 Claude 외 모델 표시", variable=self.sessions_other_var,
+                             command=lambda: self.set_display_option("sessions_other", self.sessions_other_var.get()))
         return menu
 
     def build_ring_menu(self):
@@ -2748,7 +3325,17 @@ class UsageWidget:
 
     # -- 마우스 ---------------------------------------------------------------
 
+    def on_sessions_row(self, event):
+        if not self.sessions_rect:
+            return False
+        left, top, right, bottom = self.sessions_rect
+        return left <= event.x_root < right and top <= event.y_root < bottom
+
     def on_press(self, event):
+        self.sessions_press = self.sessions_click_xy = None
+        if self.on_sessions_row(event):
+            self.sessions_press = (event.x_root, event.y_root)
+            return  # 목록을 누른 상태에서는 이동·크기 조절을 시작하지 않습니다.
         grip = self.grip
         if grip and grip[0] <= event.x <= grip[2] and grip[1] <= event.y <= grip[3]:
             if self.card_rect:                 # 원형의 상세 카드 모서리 → 카드 크기만
@@ -2763,7 +3350,15 @@ class UsageWidget:
         self.drag_origin = (event.x_root, event.y_root) + tuple(self.anchor or (0, 0))
         self.dragged = False
 
+    def sessions_moved(self, event):
+        x, y = self.sessions_press
+        return abs(event.x_root - x) + abs(event.y_root - y) >= 4
+
     def on_drag(self, event):
+        if self.sessions_press:
+            if self.sessions_moved(event):
+                self.sessions_press = None  # 끌었다가 원래 자리로 돌아와도 클릭이 아닙니다.
+            return
         if self.resize_origin:
             cx, cy, start, scale, target = self.resize_origin
             distance = math.hypot(event.x_root - cx, event.y_root - cy)
@@ -2782,7 +3377,15 @@ class UsageWidget:
         self.anchor = (anchor_x + dx, anchor_y + dy)
         self.redraw()
 
-    def on_release(self, _event):
+    def on_release(self, event):
+        if self.sessions_press:
+            clicked = self.on_sessions_row(event) and not self.sessions_moved(event)
+            self.sessions_press = None
+            if clicked:
+                if self.expanded and not self.pinned:
+                    self.sessions_click_xy = (event.x_root, event.y_root)
+                self.set_display_option("sessions_open", not self.config["sessions_open"])
+            return
         if self.resize_origin:
             self.resize_origin = None
             self.size_var.set(int(round(self.scale() * 100)))
@@ -2834,9 +3437,14 @@ class UsageWidget:
     def update_hover(self):
         """원 가까이 오면 상세 카드를 열고, 벗어나면 곧바로 닫습니다."""
         if (self.design() == "classic" or self.pinned or self.drag_origin
-                or self.resize_origin or not self.ring_center):
+                or self.sessions_press or self.resize_origin or not self.ring_center):
             return
         px, py = self.root.winfo_pointerxy()
+        # 화면 아래에서 목록을 접으면 카드가 포인터 아래로 이동할 수 있습니다.
+        # 포인터 자체가 움직이기 전에는 이를 마우스 이탈로 보지 않습니다.
+        if self.sessions_click_xy == (px, py):
+            return
+        self.sessions_click_xy = None
         now = time.time()
         if self.pointer_near(px, py):
             self.leave_since = None
@@ -2855,6 +3463,56 @@ class UsageWidget:
                     self.redraw()
 
     # -- 데이터 -------------------------------------------------------------
+
+    def start_session_tracking(self):
+        self.request_session_summary()
+        threading.Thread(target=self._session_worker, daemon=True).start()
+
+    def request_session_summary(self):
+        """숨긴 게이지도 집계 기준으로 씁니다. 작업 중 들어온 요청은 최신 것만 남깁니다."""
+        request = None
+        if self.config["sessions_show"]:
+            key = self.config["sessions_window"]
+            reset = next((r for k, _, _, r in self.all_gauges if k == key), None)
+            request = (key, reset, self.config["sessions_other"])
+        if request != self._session_request:
+            self._session_request = request
+            self.session_summary = None
+        self._session_wake.set()
+
+    def _session_worker(self):
+        tracker = None
+        logged = set()
+
+        def report_once(error):
+            if error and error not in logged:
+                logged.add(error)
+                log_error(f"세션 집계 실패:\n{error}")
+
+        while True:
+            self._session_wake.wait(60)
+            self._session_wake.clear()
+            request = self._session_request
+            if request is None:
+                continue
+            key, reset, include_other = request
+            try:
+                if tracker is None:
+                    tracker = SessionUsageTracker()
+                tracker.refresh()
+                report_once(tracker.last_error)
+                end = datetime.now(timezone.utc)
+                start = (reset or end) - timedelta(seconds=window_seconds(key))
+                summary = tracker.summary(start, end, include_other=include_other, limit=None)
+            except Exception:
+                report_once(traceback.format_exc())
+                continue
+            self.root.after(0, self._session_done, request, summary)
+
+    def _session_done(self, request, summary):
+        if request == self._session_request:
+            self.session_summary = summary
+            self.redraw()
 
     def tick(self):
         if time.time() >= self.next_fetch:
@@ -2919,6 +3577,7 @@ class UsageWidget:
         self.login_opened = False
         self.refresh_failures = 0
         gauges = self.apply_preferences(extract_gauges(payload))
+        self.request_session_summary()
         if gauges:
             self.gauges = gauges
             self.error = None
@@ -3019,7 +3678,44 @@ class UsageWidget:
             return palette["dim"]
         return palette["danger"] if self.error else palette["accent"]
 
-    def compose_card(self, paint, ox, oy, width, palette, unit, rings, footer):
+    def compose_sessions(self, paint, x, y, width, palette, unit):
+        """한도와는 별도로, 이 PC 안에서의 세션별 비중을 표시합니다."""
+        def px(value):
+            return round(value * unit)
+
+        dim, fg = palette["dim"], palette["fg"]
+        small, size = max(10, px(11)), max(11, px(12))
+        title_font = get_font("bold", size)  # 배경이 투명해지면 보통 글씨도 굵어집니다.
+        data = self.session_summary or {}
+        rows = data.get("sessions") or []
+        count = self.config["sessions_count"]
+        if not data.get("ready") or not rows:
+            message = "이 창에 이 PC 기록이 없어요" if data.get("ready") else "세션 기록 읽는 중…"
+            paint.text(x, y, message, "regular", small, dim)
+            y += max(small + 5, px(16))
+        else:
+            for row in rows[:count]:
+                share = row["share"]
+                number = f"{share:.0%}"
+                available = width - paint.measure(number, "number", size) - px(10)
+                title = ellipsize(row.get("title") or "제목 없는 세션", title_font, available)
+                paint.text(x, y, title, "regular", size, fg)
+                paint.text(x + width, y, number, "number", size, fg, "ra")
+                y += max(size + 5, px(18))
+                paint.bar(x, y, x + width, y + max(2, px(2.5)), share, palette["accent2"])
+                y += max(7, px(10))
+        if self.config["sessions_other"] and data.get("ready"):
+            tokens = compact_tokens(data["other"]["tokens"])
+            other = f"Claude 외 모델(GPT 등) · 토큰 {tokens} · 한도에 포함 안 됨"
+            # 가능하면 한 줄에 넣고, 더 줄이면 읽기 어려운 크기에서는 줄을 바꿉니다.
+            while small > max(10, px(10)) and paint.measure(other, "bold", small) > width:
+                small -= 1
+            for line in wrap_text(other, get_font("bold", small), width):
+                paint.text(x, y, line, "regular", small, dim)
+                y += max(small + 4, px(15))
+        return y
+
+    def compose_card(self, paint, ox, oy, width, palette, unit, rings, now=None, screen_origin=None):
         """사용량 목록 카드의 글자·막대를 (ox, oy) 에 배치하고 높이를 돌려줍니다."""
         def px(value):
             return round(value * unit)
@@ -3027,60 +3723,104 @@ class UsageWidget:
         pad = px(16)
         inner = width - 2 * pad
         y = oy + pad
-        paint.text(ox + pad, y, "Claude 사용량", "bold", px(13), palette["fg"])
+        small = max(10, px(11))
+        label_size, number_size = max(11, px(13)), max(12, px(14))
+        paint.text(ox + pad, y, "Claude 사용량", "bold", number_size, palette["fg"])
         paint.dot(ox + width - pad - px(4), y + px(9), px(4), self.status_color(palette))
-        y += px(30)
+        now = now or datetime.now(timezone.utc)
+        style = self.config["pace_style"]
+        fractions = [pace_fraction(k, reset, now) if style != "off" else None
+                     for k, _, _, reset in self.gauges]
+        if any(f is not None for f in fractions):
+            y += max(number_size + 6, px(22))
+            verdict, tone, detail = pace_verdict(self.gauges, fractions, now)
+            size = max(11, px(12))
+            ink = palette[tone]
+            if tone == "warn" and palette["halo"] == "#FFFFFF" and self.bg_alpha() >= 0.85:
+                ink = mix(ink, palette["fg"], 0.54)  # 밝은 배경 위 작은 경고 글씨는 진하게
+            paint.text(ox + pad, y, verdict, "bold" if detail else "regular", size, ink)
+            y += max(size + 4, px(16))
+            if detail:
+                label, suffix = detail
+                detail_size = small
+                while detail_size > max(9, px(10)) and paint.measure(label + suffix, "bold", detail_size) > inner:
+                    detail_size -= 1
+                font = get_font("bold", detail_size)
+                # 작은 카드에서도 날짜가 긴 예상 시각은 글씨 대신 좌우 여백을 줄입니다.
+                inset = max(3, min(pad, int((width - font.getlength(label + suffix)) / 2)))
+                label = ellipsize(label, font, width - 2 * inset - font.getlength(suffix))
+                paint.text(ox + inset, y, label + suffix, "regular", detail_size, mix(ink, palette["dim"], 0.5))
+                y += max(detail_size + 5, px(16))
+            y += px(9)
+        else:
+            y += px(30)
 
         if self.error:
-            for line in wrap_text(self.error, get_font("regular", px(11)), inner):
-                paint.text(ox + pad, y, line, "regular", px(11), palette["danger"])
-                y += px(16)
+            for line in wrap_text(self.error, get_font("bold", small), inner):
+                paint.text(ox + pad, y, line, "regular", small, palette["danger"])
+                y += max(small + 5, px(16))
             y += px(8)
 
         ring_keys = self.ring_keys()[:rings]
-        for key, label, percent, reset in self.gauges:
+        for (key, label, percent, reset), f in zip(self.gauges, fractions):
             index = ring_keys.index(key) if key in ring_keys else 0
             color = gauge_color(palette, percent, index)
             number = palette["fg"] if percent < RING_WARN else color
-            paint.text(ox + pad, y, label, "regular", px(12), palette["fg"])
-            paint.text(ox + width - pad, y - px(1), f"{percent:.0f}%", "number", px(13), number, "ra")
-            y += px(22)
-            paint.bar(ox + pad, y, ox + width - pad, y + px(6), percent / 100.0, color)
-            y += px(11)
+            percent_text = f"{percent:.0f}%"
+            available = inner - paint.measure(percent_text, "number", number_size) - px(10)
+            label = ellipsize(label, get_font("bold", label_size), available)
+            paint.text(ox + pad, y, label, "bold", label_size, palette["fg"])
+            paint.text(ox + width - pad, y - px(1), percent_text, "number", number_size, number, "ra")
+            y += max(number_size + 6, px(22))
+            paint.bar(ox + pad, y, ox + width - pad, y + px(6), percent / 100.0, color, style, f)
+            y += px(6) + max(2, px(3))
             remaining = format_remaining(reset)
             if remaining:
-                paint.text(ox + width - pad, y, f"{remaining} 후 리셋", "regular", px(10),
-                           palette["dim"], "ra")
-                y += px(15)
-            y += px(9)
+                right = f"{remaining} 후 리셋"
+                if f is not None:
+                    font = get_font("bold", small)
+                    room = inner - font.getlength(right) - px(8)
+                    for caption in pace_caption(key, f):
+                        if font.getlength(caption) <= room:
+                            paint.text(ox + pad, y, caption, "regular", small, palette["dim"])
+                            break
+                paint.text(ox + width - pad, y, right, "regular", small, palette["dim"], "ra")
+                y += max(small + 5, px(16))
+            y += px(13)
 
         if not self.gauges and not self.error:
-            paint.text(ox + pad, y, "불러오는 중…", "regular", px(11), palette["dim"])
-            y += px(20)
+            paint.text(ox + pad, y, "불러오는 중…", "regular", small, palette["dim"])
+            y += max(small + 6, px(20))
 
-        chat = self.config.get("auto_chat") or AUTO_CHAT_DEFAULT
-        upcoming = next_chat_slot(chat, datetime.now()) if chat["mode"] != "off" else None
-        if upcoming or getattr(self, "chat_busy", False):
-            if getattr(self, "chat_busy", False):
-                line = "자동 채팅 · 보내는 중…"
+        if screen_origin is not None:  # 높이만 재는 동안에는 클릭 영역을 바꾸지 않습니다.
+            self.sessions_rect = None
+        bottom_pad = pad
+        if self.config["sessions_show"]:
+            opened = self.config["sessions_open"]
+            heading = "세션별 사용량"
+            if opened:
+                heading += " · " + LABELS[self.config["sessions_window"]]
+            row_h = max(20, px(26))
+            mid = y + row_h / 2
+            span = max(8, px(10))
+            paint.chevron(ox + pad + span / 2, mid, span, opened)
+            paint.text(ox + pad + span + px(8), mid, heading, "bold", max(11, px(12)), palette["fg"], "lm")
+            if screen_origin is not None:
+                left, top = screen_origin
+                top += y - oy
+                self.sessions_rect = (left, top, left + width, top + row_h)
+            y += row_h
+            if opened:
+                y = self.compose_sessions(paint, ox + pad, y, inner, palette, unit)
             else:
-                day = "" if upcoming.date() == datetime.now().date() else "내일 "
-                line = f"자동 채팅 · 다음 {day}{upcoming:%H:%M}"
-                last = " ".join(str(self.config.get("auto_chat_result") or "").split()[:2])
-                if last:
-                    line += f" · 최근 {last}"      # 예) 최근 12:00 보냄 / 12:00 건너뜀 / 12:00 실패:
-            paint.text(ox + pad, y, line.rstrip(":"), "regular", px(10), palette["dim"])
-            y += px(15)
+                bottom_pad = 5 * max(3, px(4))  # 손잡이와 클릭 영역이 겹치지 않게 합니다.
 
         if self.update_available:
-            paint.text(ox + pad, y, f"새 버전 {self.update_available} · 우클릭 → 설치하기", "bold",
-                       px(10), palette["accent"])
-            y += px(16)
-
-        stamp = self.updated_at.strftime("%H:%M") if self.updated_at else "--:--"
-        paint.text(ox + pad, y, f"{stamp} 기준 · {footer}", "regular", px(10), palette["dim"])
-        y += px(15)
-        return y + pad - oy
+            line = f"새 버전 {self.update_available} · 우클릭 → 설치하기"
+            for part in wrap_text(line, get_font("bold", small), inner):
+                paint.text(ox + pad, y, part, "bold", small, palette["accent"])
+                y += max(small + 5, px(16))
+        return y + bottom_pad - oy
 
     def add_grip(self, paint, right, bottom, palette, unit):
         """오른쪽 아래 모서리의 크기 조절 손잡이(점 세 개)."""
@@ -3096,14 +3836,15 @@ class UsageWidget:
         margin = round(10 * unit)
         width = round(WIDTH * unit)
         card = Painter(palette, 0)                      # 먼저 높이만 잽니다.
-        height = self.compose_card(card, 0, 0, width, palette, unit, 1, "우클릭 메뉴")
+        now = datetime.now(timezone.utc)
+        height = self.compose_card(card, 0, 0, width, palette, unit, 1, now)
         if self.anchor is None:
             self.anchor = (area[2] - width - round(24 * unit), area[1] + round(48 * unit))
         paint.card(margin, margin, margin + width, margin + height, round(12 * unit))
-        self.compose_card(paint, margin, margin, width, palette, unit, 1, "우클릭 메뉴")
+        x, y = (int(round(v)) for v in self.anchor)
+        self.compose_card(paint, margin, margin, width, palette, unit, 1, now, (x, y))
         self.grip = self.add_grip(paint, margin + width, margin + height, palette, unit)
         self.ring_center = self.card_rect = None
-        x, y = (int(round(v)) for v in self.anchor)
         return (width + 2 * margin, height + 2 * margin), (x - margin, y - margin)
 
     def ring_keys(self):
@@ -3136,10 +3877,19 @@ class UsageWidget:
         # 카드는 링과 따로 크기를 정할 수 있습니다 (모니터 배율은 같이 따릅니다).
         card_unit = unit / self.scale() * self.card_scale()
         card = None
+        now = datetime.now(timezone.utc)
+        style = self.config["pace_style"]
         if self.expanded:
-            card_w = round(250 * card_unit)
-            card_h = self.compose_card(Painter(palette, 0), 0, 0, card_w, palette, card_unit,
-                                       layout["rings"], "클릭하면 고정 · 우클릭 메뉴")
+            available = area[3] - area[1]
+            while True:
+                card_w = round(WIDTH * card_unit)
+                card_h = self.compose_card(Painter(palette, 0), 0, 0, card_w, palette, card_unit,
+                                           layout["rings"], now)
+                if (card_h <= available or card_unit <= MIN_SCALE
+                        or (style == "off" and not self.config["sessions_show"])):
+                    break
+                # 세션이 많아 화면보다 길어질 때만 임시로 축소합니다. 설정값은 그대로 둡니다.
+                card_unit = max(MIN_SCALE, card_unit * available / card_h * 0.96)
             gap = px(10)
             if ring_x + diameter + gap + card_w <= area[2] or ring_x - gap - card_w < area[0]:
                 card_x = ring_x + diameter + gap
@@ -3169,8 +3919,9 @@ class UsageWidget:
             gauge = self.ring_gauge(slot)
             r_mid = r_outer - slot * (thickness + px(layout.get("gap", 0)))
             if gauge and not self.login_needed:
+                f = pace_fraction(gauge[0], gauge[3], now) if style != "off" else None
                 paint.ring(cx, cy, r_mid, thickness, gauge[2] / 100.0,
-                           gauge_color(palette, gauge[2], slot), layout)
+                           gauge_color(palette, gauge[2], slot), layout, style, f)
             else:
                 paint.ring(cx, cy, r_mid, thickness, 0.0, palette["track"], layout)
         if self.error or self.fetching:
@@ -3226,12 +3977,12 @@ class UsageWidget:
 
         # 상세 카드
         self.grip = None
-        self.card_rect = None
+        self.card_rect = self.sessions_rect = None
         if card:
             card_x0, card_y0 = card[0] - win_x, card[1] - win_y
             paint.card(card_x0, card_y0, card_x0 + card[2], card_y0 + card[3], round(14 * card_unit))
             self.compose_card(paint, card_x0, card_y0, card[2], palette, card_unit, layout["rings"],
-                              "클릭하면 고정 · 우클릭 메뉴")
+                              now, card[:2])
             self.grip = self.add_grip(paint, card_x0 + card[2], card_y0 + card[3], palette, card_unit)
             self.card_rect = (card[0], card[1], card[0] + card[2], card[1] + card[3])
 
@@ -3666,6 +4417,32 @@ def dump() -> int:
     return 0
 
 
+def sessions_cli() -> int:
+    """사용량 API나 설정을 읽지 않는 로컬 진단입니다."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    tracker = SessionUsageTracker()
+    tracker.refresh()
+    if tracker.last_error:
+        print(tracker.last_error, file=sys.stderr)
+        return 1
+    end = datetime.now(timezone.utc)
+    print(f"이 PC · {end.astimezone():%Y-%m-%d %H:%M} 기준 최근 5시간·7일 (리셋 기준 아님, 오프라인)")
+    for key in ("five_hour", "seven_day"):
+        start = end - timedelta(seconds=window_seconds(key))
+        info = tracker.summary(start, end, limit=10)
+        if key == "five_hour":
+            print(f"기록 {info['files']:,}개 파일 · {info['bytes']:,}바이트 · {info['scan_seconds']:.3f}초")
+        print(f"\n최근 {LABELS[key]} · Claude 상위 10개 (비중 / API 단가 추정액 / 토큰 / 제목)")
+        if not info['sessions']:
+            print("이 창에 이 PC 기록이 없어요")
+        for row in info['sessions']:
+            title = ' '.join(row['title'].split())
+            title = ''.join(c for c in title if c.isprintable())
+            print(f"{row['share']:7.2%}  ${row['cost']:10,.4f}  {row['tokens']:15,}  {title}")
+    return 0
+
+
 def update_cli(check_only=False) -> int:
     """터미널에서 업데이트를 확인하고 설치합니다 (--check-update / --update)."""
     print(f"지금 버전: {APP_VERSION}")
@@ -3734,6 +4511,8 @@ def main() -> int:
     argv = sys.argv[1:]
     args = set(argv)
     delay = parse_delay(argv)
+    if "--sessions" in args:
+        return sessions_cli()
     if "--find" in args:
         return find_report()
     if "--keys" in args:
