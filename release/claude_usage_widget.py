@@ -8,6 +8,10 @@ Claude 사용량 위젯 (Windows / 표준 라이브러리 전용)
   https://api.anthropic.com/api/oauth/usage 를 주기적으로 호출하고,
   5시간 / 7일 사용률을 항상 위에 떠 있는 작은 창에 표시합니다.
 
+V12.9 에서 바뀐 점
+  - 페이스 표시 '연한 영역': 예상보다 많이 쓰면 예상 위치를 넘친 부분만
+    다른 색(붉은 경고색, 막대가 붉은 계열이면 노란 경고색)으로 칠합니다.
+
 V12.8 에서 바뀐 점
   - 페이스 표시: 지금까지 시간이 얼마나 지났는지 막대와 링에 표시합니다.
     우클릭 → 페이스 표시에서 연한 영역(기본)·선만·끄기 중 고릅니다.
@@ -115,6 +119,7 @@ V12 에서 바뀐 점
   폴링 간격은 180초 미만으로 내리지 않도록 막아두었습니다.
 """
 
+import colorsys
 import datetime as _su_dt
 import hashlib
 import json
@@ -151,7 +156,7 @@ REFRESH_COMMAND = ("mcp", "list")
 REFRESH_TIMEOUT = 60      # 초. 갱신 명령을 이만큼 기다립니다.
 
 # 업데이트. 배포할 때 이 번호를 올리고 release_widget.py 로 서명해 올립니다.
-APP_VERSION = "12.8"
+APP_VERSION = "12.9"
 # exe 로 묶여 실행 중인지(PyInstaller). exe 면 exe 를, 아니면 이 .py 를 업데이트합니다.
 FROZEN = bool(getattr(sys, "frozen", False))
 EXE_NAME = "ClaudeUsageWidget.exe"
@@ -1878,6 +1883,7 @@ HOVER_POLL_MS = 40
 HOVER_OPEN_DELAY = 0.15    # 초. 원 가까이 이만큼 머물면 상세 카드를 엽니다.
 HOVER_CLOSE_DELAY = 0.08   # 초. 링과 카드 사이 틈을 지날 때 깜빡이지 않을 만큼만 기다립니다.
 RING_WARN, RING_DANGER = 75, 90
+OVER_HUE_GAP = 20          # 넘친 부분 색이 막대 색과 이만큼(도) 다르지 않으면 다른 경고색을 씁니다.
 
 # 모양. 값은 크기 100%, 화면 배율 100% 기준 픽셀입니다.
 LAYOUTS = {
@@ -1959,6 +1965,22 @@ def gauge_color(palette, percent, index=0):
     if percent >= RING_WARN:
         return palette["warn"]
     return palette["accent2"] if index else palette["accent"]
+
+
+def hue_gap(a, b):
+    """두 색의 색상환 각도 차이(0~180도)."""
+    def hue(color):
+        return colorsys.rgb_to_hsv(*(v / 255 for v in rgb(color)))[0] * 360
+    gap = abs(hue(a) - hue(b)) % 360
+    return min(gap, 360 - gap)
+
+
+def over_color(palette, color):
+    """예상보다 많이 쓴 부분의 색. 붉은 경고색을 쓰고, 막대 색과 비슷하면 노란 경고색을 씁니다."""
+    danger, warn = palette["danger"], palette["warn"]
+    if color != danger and hue_gap(color, danger) >= OVER_HUE_GAP:
+        return danger
+    return warn
 
 
 def ring_start(sweep):
@@ -2049,7 +2071,8 @@ class Painter:
     def bar(self, x0, y0, x1, y1, fraction, color, style="off", pace=None):
         f = self._pace_position(pace, x1 - x0)
         op = ("bar", x0, y0, x1, y1, fraction, color)
-        self.ops.append(op + (f,) if style == "shade" and f is not None and f > fraction else op)
+        # 연한 영역: 덜 썼으면 예상 위치까지 연하게, 더 썼으면 넘친 부분만 다른 색으로 그립니다.
+        self.ops.append(op + (f,) if style == "shade" and f is not None and f != fraction else op)
         if style == "line" and f is not None:
             self._tick(x0 + (x1 - x0) * f, (y0 + y1) / 2, 0, 1, y1 - y0)
 
@@ -2058,7 +2081,7 @@ class Painter:
         f = self._pace_position(pace, r_mid * math.radians(sweep))
         op = ("ring", cx, cy, r_mid, thickness, fraction, color,
               sweep, layout.get("caps"), layout.get("segments", 0))
-        self.ops.append(op + (f,) if style == "shade" and f is not None and f > fraction else op)
+        self.ops.append(op + (f,) if style == "shade" and f is not None and f != fraction else op)
         if style == "line" and f is not None:
             angle = math.radians(ring_start(sweep) + sweep * f)
             dx, dy = math.cos(angle), math.sin(angle)
@@ -2128,8 +2151,11 @@ class Painter:
                 draw.rounded_rectangle([x0 * k, y0 * k, x1 * k, y1 * k], radius=radius,
                                        fill=rgb(palette["track"]) + (255,))
                 layers = [(fraction, color)]
-                if shade:
+                if shade and shade[0] > fraction:
                     layers.insert(0, (shade[0], mix(color, palette["track"], 0.62)))
+                elif shade:
+                    # 넘친 부분 색으로 끝까지 칠한 뒤, 예상 위치까지 원래 색을 덮습니다.
+                    layers = [(fraction, over_color(palette, color)), (shade[0], color)]
                 for amount, ink in layers:
                     if amount <= 0:
                         continue
@@ -2148,7 +2174,18 @@ class Painter:
                 line = max(1, round(thickness * k))
                 parts = ring_parts(sweep, caps, segments, fraction)
                 inks = [color if part[2] else palette["track"] for part in parts]
-                if shade:
+                if shade and shade[0] < fraction:
+                    over = over_color(palette, color)
+                    if segments:
+                        for i in range(round(shade[0] * segments), len(parts)):
+                            if parts[i][2]:
+                                inks[i] = over
+                    else:
+                        inks[-1] = over
+                        if shade[0] > 0:
+                            parts.append((ring_start(sweep), sweep * shade[0], True, caps == "round"))
+                            inks.append(color)
+                elif shade:
                     tint = mix(color, palette["track"], 0.62)
                     if segments:
                         for i in range(round(shade[0] * segments)):
